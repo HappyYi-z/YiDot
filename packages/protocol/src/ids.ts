@@ -68,3 +68,42 @@ export const Sha256HexSchema = z
   .string()
   .regex(/^[0-9a-f]{64}$/, 'Must be a lowercase 64-character SHA-256 hex digest');
 export type Sha256Hex = z.infer<typeof Sha256HexSchema>;
+
+export const FenceEpochSchema = z.number().int().nonnegative().brand<'FenceEpoch'>();
+export type FenceEpoch = z.infer<typeof FenceEpochSchema>;
+export const parseFenceEpoch = (input: unknown): FenceEpoch => FenceEpochSchema.parse(input);
+
+export const RequestIdSchema = z
+  .string()
+  .min(1, 'requestId must not be empty')
+  .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), 'requestId contains control characters')
+  .refine(
+    (v) => new TextEncoder().encode(v).byteLength <= 256,
+    'requestId must not exceed 256 UTF-8 bytes',
+  )
+  .brand<'RequestId'>();
+export type RequestId = z.infer<typeof RequestIdSchema>;
+export const parseRequestId = (input: unknown): RequestId => RequestIdSchema.parse(input);
+
+export const QueueControlIdSchema = IdStringSchema.brand<'QueueControlId'>();
+export type QueueControlId = z.infer<typeof QueueControlIdSchema>;
+export const parseQueueControlId = (input: unknown): QueueControlId =>
+  QueueControlIdSchema.parse(input);
+
+export const QueueDigestSchema = Sha256HexSchema.brand<'QueueDigest'>();
+export type QueueDigest = z.infer<typeof QueueDigestSchema>;
+export const parseQueueDigest = (input: unknown): QueueDigest => QueueDigestSchema.parse(input);
+
+export const DurableTaskTokenSchema = z
+  .number()
+  .int()
+  .positive()
+  .brand<'DurableTaskToken'>();
+export type DurableTaskToken = z.infer<typeof DurableTaskTokenSchema>;
+export const parseDurableTaskToken = (input: unknown): DurableTaskToken =>
+  DurableTaskTokenSchema.parse(input);
+
+export const SchedulerLeaseTokenSchema = IdStringSchema.brand<'SchedulerLeaseToken'>();
+export type SchedulerLeaseToken = z.infer<typeof SchedulerLeaseTokenSchema>;
+export const parseSchedulerLeaseToken = (input: unknown): SchedulerLeaseToken =>
+  SchedulerLeaseTokenSchema.parse(input);

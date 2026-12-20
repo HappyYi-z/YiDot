@@ -27,8 +27,9 @@ describe('L7 DatabaseContext & Schema v1 invariants', () => {
       const elapsedMs = performance.now() - startedAt;
       expect(elapsedMs).toBeLessThan(500);
 
-      expect(ctx.getSchemaVersion()).toBe(1);
+      expect(ctx.getSchemaVersion()).toBe(2);
       expect(ctx.pragmaScalar('journal_mode')).toBe('wal');
+      expect(ctx.pragmaScalar('synchronous')).toBe(2);
       expect(ctx.pragmaScalar('foreign_keys')).toBe(1);
 
       const allTables = ctx
@@ -118,37 +119,37 @@ describe('L7 DatabaseContext & Schema v1 invariants', () => {
         )
         .run('marker', '"v1"', '2026-12-20T00:00:00.000Z');
 
-      const v2Migration: MigrationStep = {
-        version: 2,
-        name: 'test_v2',
+      const v3Migration: MigrationStep = {
+        version: 3,
+        name: 'test_v3',
         up(tx) {
           tx.prepareCached(
             'INSERT INTO system_config(key, value_json, updated_at) VALUES (?, ?, ?)',
-          ).run('marker_v2', '"upgraded"', '2026-12-20T00:01:00.000Z');
+          ).run('marker_v3', '"upgraded"', '2026-12-20T00:01:00.000Z');
         },
       };
 
-      const result = ctx.migrate([...CORE_MIGRATIONS, v2Migration]);
-      expect(result.fromVersion).toBe(1);
-      expect(result.toVersion).toBe(2);
+      const result = ctx.migrate([...CORE_MIGRATIONS, v3Migration]);
+      expect(result.fromVersion).toBe(2);
+      expect(result.toVersion).toBe(3);
       expect(result.backupPath).toBeTruthy();
       expect(fs.existsSync(result.backupPath!)).toBe(true);
 
-      // Verify backup snapshot is valid SQLite at v1 without v2 write
+      // Verify backup snapshot is valid SQLite at v2 without v3 write
       const backupCtx = DatabaseContext.open({ path: result.backupPath! });
       try {
-        expect(backupCtx.getSchemaVersion()).toBe(1);
+        expect(backupCtx.getSchemaVersion()).toBe(2);
         expect(backupCtx.pragmaScalar('quick_check')).toBe('ok');
         expect(
           backupCtx
             .prepareCached('SELECT value_json FROM system_config WHERE key = ?')
-            .get('marker_v2'),
+            .get('marker_v3'),
         ).toBeUndefined();
       } finally {
         backupCtx.close();
       }
 
-      // Opening v2 database with only v1 migrations MUST refuse downgrade
+      // Opening v3 database with only v1..v2 migrations MUST refuse downgrade
       expect(() => ctx.migrate(CORE_MIGRATIONS)).toThrow(SchemaDowngradeError);
     } finally {
       ctx.close();
@@ -288,6 +289,137 @@ describe('L7 DatabaseContext & Schema v1 invariants', () => {
       expect(rows[0]?.snippet).toContain('[node:sqlite]');
     } finally {
       ctx.close();
+    }
+  });
+
+  it('enforces Schema v2 monotonic fence_epoch, stale-epoch write guards, and goal/handoff terminal immutability', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'v2.sqlite');
+    const ctx = DatabaseContext.open({ path: dbPath, synchronous: 'NORMAL' });
+    try {
+      expect(ctx.pragmaScalar('synchronous')).toBe(1);
+      ctx.migrate(CORE_MIGRATIONS);
+      const now = '2026-12-20T00:00:00.000Z';
+      const digest = 'a'.repeat(64);
+
+      ctx
+        .prepareCached(
+          `INSERT INTO users(id, username, display_name, password_hash, role, status, permissions_json, created_at, updated_at)
+           VALUES ('u1', 'alice', 'Alice', 'hash', 'admin', 'active', '[]', ?, ?)`,
+        )
+        .run(now, now);
+      ctx
+        .prepareCached(
+          `INSERT INTO dots(id, owner_user_id, display_name, is_default, version, prompts_json, policy_json, identity_hash, status, created_at, updated_at)
+           VALUES ('d1', 'u1', 'Mini', 1, 1, '{}', '{}', ?, 'active', ?, ?)`,
+        )
+        .run(digest, now, now);
+      ctx
+        .prepareCached(
+          `INSERT INTO workspaces(id, owner_user_id, dot_id, name, dir_name, execution_mode, is_home, onboarding_state, memory_store_revision, created_at, updated_at)
+           VALUES ('w1', 'u1', 'd1', 'Home', 'home-u1', 'container', 1, 'pending', 0, ?, ?)`,
+        )
+        .run(now, now);
+      ctx
+        .prepareCached(
+          `INSERT INTO sessions(id, workspace_id, owner_user_id, title, engine_kind, runtime_state, config_fingerprint, runtime_revision, fence_epoch, created_at, updated_at)
+           VALUES ('s1', 'w1', 'u1', 'Dur', 'durable', 'ready', ?, 1, 2, ?, ?)`,
+        )
+        .run(digest, now, now);
+
+      // 1. sessions.fence_epoch must be monotonic
+      expect(() =>
+        ctx.prepareCached(`UPDATE sessions SET fence_epoch = 1 WHERE id = 's1'`).run(),
+      ).toThrow(/fence_epoch must be monotonic/i);
+
+      // 2. Stale input_receipts insert rejected; current epoch accepted
+      expect(() =>
+        ctx
+          .prepareCached(
+            `INSERT INTO input_receipts(id, session_id, request_id, payload_json, payload_digest, state, fence_epoch, created_at)
+             VALUES ('ir1', 's1', 'req1', '{"text":"hi"}', ?, 'admitted', 1, ?)`,
+          )
+          .run(digest, now),
+      ).toThrow(/STALE_FENCE_EPOCH/i);
+
+      ctx
+        .prepareCached(
+          `INSERT INTO input_receipts(id, session_id, request_id, payload_json, payload_digest, state, fence_epoch, created_at)
+           VALUES ('ir1', 's1', 'req1', '{"text":"hi"}', ?, 'admitted', 2, ?)`,
+        )
+        .run(digest, now);
+
+      // Advance epoch -> stale update without matching epoch rejected
+      ctx.prepareCached(`UPDATE sessions SET fence_epoch = 3 WHERE id = 's1'`).run();
+      expect(() =>
+        ctx
+          .prepareCached(`UPDATE input_receipts SET state = 'submitted', fence_epoch = 2 WHERE id = 'ir1'`)
+          .run(),
+      ).toThrow(/STALE_FENCE_EPOCH/i);
+      ctx
+        .prepareCached(`UPDATE input_receipts SET state = 'submitted', fence_epoch = 3 WHERE id = 'ir1'`)
+        .run();
+
+      // 3. Stale queue_controls insert rejected; current epoch accepted
+      expect(() =>
+        ctx
+          .prepareCached(
+            `INSERT INTO queue_controls(id, session_id, request_id, expected_queue_digest, command_json, command_digest, state, fence_epoch, created_at)
+             VALUES ('qc1', 's1', 'qreq1', ?, '{"kind":"cancel"}', ?, 'pending', 2, ?)`,
+          )
+          .run(digest, digest, now),
+      ).toThrow(/STALE_FENCE_EPOCH/i);
+
+      // 4. Stale approval dispatch claim rejected by DB trigger
+      ctx
+        .prepareCached(
+          `INSERT INTO approvals(
+             id, owner_user_id, session_id, operation_kind, target_descriptor,
+             source_runtime, source_key, intent_json, parameters_digest,
+             arguments_ciphertext, fence_epoch, state, created_at, expires_at
+           ) VALUES (
+             'ap1', 'u1', 's1', 'mcp.call', 'srv:tool',
+             'durable', 'k1', '{"ok":true}', ?, 'cipher', 2, 'approved', ?, ?
+           )`,
+        )
+        .run(digest, now, '2026-12-21T00:00:00.000Z');
+      expect(() =>
+        ctx
+          .prepareCached(
+            `UPDATE approvals SET state = 'dispatching', dispatched_at = ?, dispatch_owner = 'p1', fence_epoch = 2 WHERE id = 'ap1'`,
+          )
+          .run(now),
+      ).toThrow(/STALE_FENCE_EPOCH/i);
+
+      // 5. Goal & Handoff terminal states immutable
+      ctx
+        .prepareCached(
+          `INSERT INTO goals(id, owner_user_id, workspace_id, session_id, objective, criteria_json, frozen_context_digest, state, budget_max_runs, runs_used, revision, created_at, updated_at)
+           VALUES ('g1', 'u1', 'w1', 's1', 'Ship', '[]', ?, 'completed', 5, 1, 1, ?, ?)`,
+        )
+        .run(digest, now, now);
+      expect(() =>
+        ctx.prepareCached(`UPDATE goals SET state = 'active' WHERE id = 'g1'`).run(),
+      ).toThrow(/goal terminal state is immutable/i);
+
+      ctx
+        .prepareCached(
+          `INSERT INTO grants(id, owner_user_id, scope_kind, scope_id, allowed_tools_json, max_calls, calls_used, revision, expires_at, created_at)
+           VALUES ('gr1', 'u1', 'handoff', 'h1', '[]', 5, 0, 1, '2026-12-21T00:00:00.000Z', ?)`,
+        )
+        .run(now);
+      ctx
+        .prepareCached(
+          `INSERT INTO handoffs(id, owner_user_id, origin_kind, origin_id, target_dot_id, session_id, grant_id, state, revision, created_at, updated_at)
+           VALUES ('h1', 'u1', 'goal', 'g1', 'd1', 's1', 'gr1', 'uncertain', 1, ?, ?)`,
+        )
+        .run(now, now);
+      expect(() =>
+        ctx.prepareCached(`UPDATE handoffs SET state = 'running' WHERE id = 'h1'`).run(),
+      ).toThrow(/handoff terminal state is immutable/i);
+    } finally {
+      ctx.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

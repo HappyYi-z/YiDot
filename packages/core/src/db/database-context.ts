@@ -4,6 +4,8 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import { SchemaBackupError, SchemaDowngradeError } from './errors.js';
 
+export type SqliteSynchronousMode = 'NORMAL' | 'FULL';
+
 export interface DatabaseOpenOptions {
   /** Absolute file path or ':memory:' for ephemeral test databases. */
   path: string;
@@ -11,6 +13,8 @@ export interface DatabaseOpenOptions {
   backupDir?: string;
   /** SQLite busy_timeout in milliseconds (default: 5000). */
   busyTimeoutMs?: number;
+  /** SQLite PRAGMA synchronous mode for file-backed DBs (default: 'FULL' per P1-B). */
+  synchronous?: SqliteSynchronousMode;
 }
 
 export interface MigrationStep {
@@ -63,8 +67,9 @@ export class DatabaseContext {
     const busyTimeout = Math.max(0, options.busyTimeoutMs ?? 5000);
     db.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
     if (!isMemory) {
+      const syncMode = options.synchronous ?? 'FULL';
       db.exec('PRAGMA journal_mode = WAL');
-      db.exec('PRAGMA synchronous = NORMAL');
+      db.exec(`PRAGMA synchronous = ${syncMode}`);
     }
     db.exec('PRAGMA temp_store = MEMORY');
     db.exec('PRAGMA foreign_keys = ON');
