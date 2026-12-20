@@ -16,7 +16,7 @@ import {
   Sha256HexSchema,
   UserIdSchema,
   WorkspaceIdSchema,
-  type ApprovalId,
+  type ApprovalDispatchPort,
   type DotId,
   type DurableTaskToken,
   type FenceEpoch,
@@ -371,23 +371,6 @@ export interface BlockedDurableSession {
   close(): Promise<void>;
 }
 
-export interface ApprovalDispatchPort {
-  claimDispatch(input: {
-    readonly approvalId: ApprovalId;
-    readonly sessionId: SessionId;
-    readonly parametersDigest: Sha256Hex;
-    readonly fenceEpoch: FenceEpoch;
-    readonly dispatchOwner: string;
-  }): 'claimed' | 'not_approved' | 'stale_fence';
-  completeDispatch(input: {
-    readonly approvalId: ApprovalId;
-    readonly resultCiphertext: string;
-    readonly resultDigest: Sha256Hex;
-  }): void;
-  markUncertain(input: {
-    readonly approvalId: ApprovalId;
-    readonly reason: string;
-  }): void;
-}
+export type { ApprovalDispatchPort };
 
 export const ApprovalIdRefSchema = ApprovalIdSchema;

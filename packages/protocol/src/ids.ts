@@ -107,3 +107,21 @@ export const SchedulerLeaseTokenSchema = IdStringSchema.brand<'SchedulerLeaseTok
 export type SchedulerLeaseToken = z.infer<typeof SchedulerLeaseTokenSchema>;
 export const parseSchedulerLeaseToken = (input: unknown): SchedulerLeaseToken =>
   SchedulerLeaseTokenSchema.parse(input);
+
+/** Canonical 24-character UTC ISO-8601 timestamp (preserves SQLite lexicographical ordering). */
+export const UtcIsoTimestampSchema = z
+  .string()
+  .regex(
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+    'Must be canonical 24-character UTC ISO-8601 timestamp',
+  )
+  .refine((value) => {
+    const parsedMs = Date.parse(value);
+    return Number.isFinite(parsedMs) && new Date(parsedMs).toISOString() === value;
+  }, 'Must be a valid calendar UTC ISO-8601 timestamp')
+  .brand<'UtcIsoTimestamp'>();
+export type UtcIsoTimestamp = z.infer<typeof UtcIsoTimestampSchema>;
+export const parseUtcIsoTimestamp = (input: unknown): UtcIsoTimestamp =>
+  UtcIsoTimestampSchema.parse(input);
+export const toUtcIsoTimestamp = (date: Date = new Date()): UtcIsoTimestamp =>
+  UtcIsoTimestampSchema.parse(date.toISOString());

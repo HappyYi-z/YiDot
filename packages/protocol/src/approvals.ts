@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { Sha256HexSchema } from './ids.js';
+import {
+  Sha256HexSchema,
+  type ApprovalId,
+  type FenceEpoch,
+  type SessionId,
+  type Sha256Hex,
+} from './ids.js';
 
 export const ApprovalStateSchema = z.enum([
   'pending',
@@ -39,6 +45,26 @@ export const ApprovalDecisionRequestSchema = z.object({
   decision: z.enum(['approve', 'deny']),
 });
 export type ApprovalDecisionRequest = z.infer<typeof ApprovalDecisionRequestSchema>;
+
+/** Shared two-phase claim-before-dispatch port implemented by L6 ApprovalLedger and consumed by L5. */
+export interface ApprovalDispatchPort {
+  claimDispatch(input: {
+    readonly approvalId: ApprovalId;
+    readonly sessionId: SessionId;
+    readonly parametersDigest: Sha256Hex;
+    readonly fenceEpoch: FenceEpoch;
+    readonly dispatchOwner: string;
+  }): 'claimed' | 'not_approved' | 'stale_fence';
+  completeDispatch(input: {
+    readonly approvalId: ApprovalId;
+    readonly resultCiphertext: string;
+    readonly resultDigest: Sha256Hex;
+  }): void;
+  markUncertain(input: {
+    readonly approvalId: ApprovalId;
+    readonly reason: string;
+  }): void;
+}
 
 const LEGAL_APPROVAL_TRANSITIONS: Record<ApprovalState, readonly ApprovalState[]> = {
   pending: ['approved', 'denied', 'cancelled'],

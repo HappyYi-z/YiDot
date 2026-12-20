@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b && tsc --noEmit -p packages/runtime-durable/tsconfig.tests.json",
+    "typecheck": "tsc -b && tsc --noEmit -p packages/core/tsconfig.tests.json && tsc --noEmit -p packages/runtime-durable/tsconfig.tests.json",
     "lint": "eslint .",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "check:glossary": "node scripts/check-glossary.mjs",

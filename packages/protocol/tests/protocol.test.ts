@@ -9,12 +9,15 @@ import {
   PromptPlanSchema,
   RuntimeEventSchema,
   StreamEventSchema,
+  UtcIsoTimestampSchema,
   YiDotError,
   isLegalApprovalTransition,
   parseApprovalId,
   parseSessionId,
   parseUserId,
+  parseUtcIsoTimestamp,
   parseWorkspaceId,
+  toUtcIsoTimestamp,
 } from '../src/index.js';
 
 describe('@yidot/protocol contracts', () => {
@@ -166,5 +169,14 @@ describe('@yidot/protocol contracts', () => {
     const err = new YiDotError('APPROVAL_TRANSITION_INVALID', 'Invalid move', 409);
     expect(err.code).toBe('APPROVAL_TRANSITION_INVALID');
     expect(err.httpStatus).toBe(409);
+  });
+
+  it('enforces canonical 24-char UTC ISO-8601 timestamps and rejects offsets or calendar rollovers', () => {
+    const fixed = toUtcIsoTimestamp(new Date('2026-12-20T08:00:00.000Z'));
+    expect(fixed).toBe('2026-12-20T08:00:00.000Z');
+    expect(parseUtcIsoTimestamp('2026-12-20T08:00:00.123Z')).toBe('2026-12-20T08:00:00.123Z');
+    expect(() => UtcIsoTimestampSchema.parse('2026-12-20T09:00:00+08:00')).toThrow();
+    expect(() => UtcIsoTimestampSchema.parse('2026-12-20T08:00:00Z')).toThrow();
+    expect(() => UtcIsoTimestampSchema.parse('2026-02-30T00:00:00.000Z')).toThrow();
   });
 });
