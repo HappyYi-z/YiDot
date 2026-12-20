@@ -1,0 +1,46 @@
+export {
+  DotRegistry,
+  type CreateDotInput,
+  type UpdateDotInput,
+} from './dot-registry.js';
+export {
+  CapabilityMaterializer,
+  MAX_SKILL_BYTES,
+  MAX_SKILL_FILES,
+  hashSkillDirectory,
+  resolveSkills,
+  type ResolveSkillsInput,
+  type SkillHashResult,
+  type SyncSkillsResult,
+} from './skill-resolver.js';
+export {
+  McpCatalog,
+  type InvokeMcpToolInput,
+  type McpServerRecord,
+  type RegisterMcpServerInput,
+} from './mcp-catalog.js';
+export {
+  DotPolicySchema,
+  DotPromptsSchema,
+  McpServerConfigSchema,
+  McpServerPolicySchema,
+  SKILL_LAYER_PRECEDENCE,
+  SkillLayerSourceSchema,
+  SkillSelectionPolicySchema,
+  type DotPolicy,
+  type DotProfileRecord,
+  type DotPromptVersionRecord,
+  type DotPrompts,
+  type EffectiveDotResolution,
+  type LiveUserPolicyContext,
+  type McpManifest,
+  type McpServerConfig,
+  type McpServerPolicy,
+  type McpToolBinding,
+  type McpToolDescriptor,
+  type SkillEntry,
+  type SkillLayerRoot,
+  type SkillLayerSource,
+  type SkillManifest,
+  type SkillSelectionPolicy,
+} from './types.js';

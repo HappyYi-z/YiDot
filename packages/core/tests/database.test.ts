@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   CORE_MIGRATIONS,
+  CURRENT_SCHEMA_VERSION,
   DatabaseContext,
   SchemaDowngradeError,
   type MigrationStep,
@@ -27,7 +28,7 @@ describe('L7 DatabaseContext & Schema v1 invariants', () => {
       const elapsedMs = performance.now() - startedAt;
       expect(elapsedMs).toBeLessThan(500);
 
-      expect(ctx.getSchemaVersion()).toBe(2);
+      expect(ctx.getSchemaVersion()).toBe(CURRENT_SCHEMA_VERSION);
       expect(ctx.pragmaScalar('journal_mode')).toBe('wal');
       expect(ctx.pragmaScalar('synchronous')).toBe(2);
       expect(ctx.pragmaScalar('foreign_keys')).toBe(1);
@@ -119,37 +120,38 @@ describe('L7 DatabaseContext & Schema v1 invariants', () => {
         )
         .run('marker', '"v1"', '2026-12-20T00:00:00.000Z');
 
-      const v3Migration: MigrationStep = {
-        version: 3,
-        name: 'test_v3',
+      const nextVersion = CURRENT_SCHEMA_VERSION + 1;
+      const vNextMigration: MigrationStep = {
+        version: nextVersion,
+        name: `test_v${nextVersion}`,
         up(tx) {
           tx.prepareCached(
             'INSERT INTO system_config(key, value_json, updated_at) VALUES (?, ?, ?)',
-          ).run('marker_v3', '"upgraded"', '2026-12-20T00:01:00.000Z');
+          ).run('marker_next', '"upgraded"', '2026-12-20T00:01:00.000Z');
         },
       };
 
-      const result = ctx.migrate([...CORE_MIGRATIONS, v3Migration]);
-      expect(result.fromVersion).toBe(2);
-      expect(result.toVersion).toBe(3);
+      const result = ctx.migrate([...CORE_MIGRATIONS, vNextMigration]);
+      expect(result.fromVersion).toBe(CURRENT_SCHEMA_VERSION);
+      expect(result.toVersion).toBe(nextVersion);
       expect(result.backupPath).toBeTruthy();
       expect(fs.existsSync(result.backupPath!)).toBe(true);
 
-      // Verify backup snapshot is valid SQLite at v2 without v3 write
+      // Verify backup snapshot is valid SQLite at CURRENT_SCHEMA_VERSION without next write
       const backupCtx = DatabaseContext.open({ path: result.backupPath! });
       try {
-        expect(backupCtx.getSchemaVersion()).toBe(2);
+        expect(backupCtx.getSchemaVersion()).toBe(CURRENT_SCHEMA_VERSION);
         expect(backupCtx.pragmaScalar('quick_check')).toBe('ok');
         expect(
           backupCtx
             .prepareCached('SELECT value_json FROM system_config WHERE key = ?')
-            .get('marker_v3'),
+            .get('marker_next'),
         ).toBeUndefined();
       } finally {
         backupCtx.close();
       }
 
-      // Opening v3 database with only v1..v2 migrations MUST refuse downgrade
+      // Opening next-version database with only CORE_MIGRATIONS MUST refuse downgrade
       expect(() => ctx.migrate(CORE_MIGRATIONS)).toThrow(SchemaDowngradeError);
     } finally {
       ctx.close();

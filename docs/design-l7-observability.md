@@ -391,3 +391,10 @@ stateDiagram-v2
    - 验证 `verifiedCostUsd: null` 落库为 `pricing_status = 'unpriced', cost_usd = NULL`（严禁为 `0`），`summarize()` 正确区分 `pricedRuns` 与 `unpricedRuns`；
    - 验证先写 `(input=100, cost=0.05, priced)` 再写 `(input=80, cost=null, unpriced)` 后库内仍保留 `input=100, cost=0.05, priced`；
    - 验证 `AuditSink.append()` 拒绝含敏感键名的 metadata，且原生 SQL 对 `audit_events` 执行 `UPDATE` 或 `DELETE` 被 Schema v3 触发器 `ABORT` 拒绝。
+
+---
+
+## 八、Slice 1 实施同步记录（零外网依赖实测裁决）
+
+- **状态更新**：L7 `packages/core/src/observability` 与 Schema v3 迁移 `packages/core/src/db/migrations/0003-audit-append-only.ts` 已在 Slice 1 落地并通过 `npm run check`。
+- **关键工程变更**：`StructuredLogger` 改为零依赖原生 Node 24 JSON-Lines `Writable` 流实现（替代原草案中的 `pino`），递归脱敏 `apiKey`/`password`/`cookie`/`authorization`/`token`/`secret`/`prompt`/`content` 等敏感键；零外部 npm 新增依赖。

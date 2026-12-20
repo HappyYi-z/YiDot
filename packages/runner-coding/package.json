@@ -12,6 +12,7 @@
     }
   },
   "dependencies": {
-    "@yidot/protocol": "0.1.0"
+    "@yidot/protocol": "0.1.0",
+    "zod": "4.3.6"
   }
 }
