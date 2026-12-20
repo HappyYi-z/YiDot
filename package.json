@@ -1,0 +1,31 @@
+{
+  "name": "yidot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "YiDot: self-hosted personal AI assistant and durable task runtime.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check:glossary": "node scripts/check-glossary.mjs",
+    "check:size": "node scripts/check-size.mjs",
+    "check:arch": "node scripts/check-arch.mjs",
+    "check:all": "npm run check:glossary && npm run check:size && npm run check:arch && npm run typecheck && npm test",
+    "format": "prettier --write \"packages/**/*.{ts,tsx,json}\" \"scripts/**/*.mjs\""
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "prettier": "3.8.3",
+    "tsx": "4.19.4",
+    "typescript": "5.9.3",
+    "vitest": "4.1.1"
+  }
+}

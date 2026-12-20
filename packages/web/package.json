@@ -1,0 +1,11 @@
+{
+  "name": "@yidot/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@yidot/protocol": "0.1.0"
+  }
+}
