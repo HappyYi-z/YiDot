@@ -13,19 +13,22 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "lint": "eslint .",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
     "check:glossary": "node scripts/check-glossary.mjs",
     "check:size": "node scripts/check-size.mjs",
-    "check:arch": "node scripts/check-arch.mjs",
-    "check:all": "npm run check:glossary && npm run check:size && npm run check:arch && npm run typecheck && npm test",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run lint && npm run check:boundaries && npm run check:glossary && npm run check:size && npm test",
     "format": "prettier --write \"packages/**/*.{ts,tsx,json}\" \"scripts/**/*.mjs\""
   },
   "devDependencies": {
     "@types/node": "22.15.3",
+    "eslint": "9.25.1",
     "prettier": "3.8.3",
     "tsx": "4.19.4",
     "typescript": "5.9.3",
+    "typescript-eslint": "8.76.0",
     "vitest": "4.1.1"
   }
 }

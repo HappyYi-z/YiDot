@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { z } from 'zod';
 import { SchemaBackupError, SchemaDowngradeError } from './errors.js';
 
 export interface DatabaseOpenOptions {
@@ -26,6 +27,9 @@ export interface MigrationResult {
 }
 
 export type TransactionMode = 'deferred' | 'immediate';
+
+const RecordRowSchema = z.record(z.string(), z.unknown());
+const VersionRowSchema = z.object({ version: z.number() });
 
 function escapeSqlStringLiteral(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
@@ -101,12 +105,11 @@ export class DatabaseContext {
     if (!/^[a-z_]+$/i.test(name)) {
       throw new Error(`Invalid PRAGMA name: ${name}`);
     }
-    const row = this.db.prepare(`PRAGMA ${name}`).get() as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return undefined;
-    const firstKey = Object.keys(row)[0];
-    return firstKey !== undefined ? row[firstKey] : undefined;
+    const raw: unknown = this.db.prepare(`PRAGMA ${name}`).get();
+    const parsed = RecordRowSchema.safeParse(raw);
+    if (!parsed.success) return undefined;
+    const firstKey = Object.keys(parsed.data)[0];
+    return firstKey !== undefined ? parsed.data[firstKey] : undefined;
   }
 
   transaction<T>(fn: () => T, mode: TransactionMode = 'deferred'): T {
@@ -159,10 +162,11 @@ export class DatabaseContext {
       )
       .get();
     if (!exists) return 0;
-    const row = this.db
+    const raw: unknown = this.db
       .prepare('SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations')
-      .get() as { version: number } | undefined;
-    return Number(row?.version ?? 0);
+      .get();
+    const parsed = VersionRowSchema.parse(raw);
+    return parsed.version;
   }
 
   backupTo(destPath: string): string {
@@ -183,10 +187,9 @@ export class DatabaseContext {
       }
       const probe = new DatabaseSync(resolved, { readOnly: true });
       try {
-        const check = probe.prepare('PRAGMA quick_check').get() as
-          | Record<string, unknown>
-          | undefined;
-        const firstVal = check ? Object.values(check)[0] : undefined;
+        const raw: unknown = probe.prepare('PRAGMA quick_check').get();
+        const parsed = RecordRowSchema.safeParse(raw);
+        const firstVal = parsed.success ? Object.values(parsed.data)[0] : undefined;
         if (firstVal !== 'ok') {
           throw new SchemaBackupError(
             `Backup quick_check failed: ${String(firstVal)}`,
@@ -208,15 +211,15 @@ export class DatabaseContext {
   migrate(steps: readonly MigrationStep[]): MigrationResult {
     this.assertOpen();
     const sorted = [...steps].sort((a, b) => a.version - b.version);
-    for (let i = 0; i < sorted.length; i++) {
-      const step = sorted[i]!;
-      const prev = i > 0 ? sorted[i - 1]! : undefined;
+    let prevVersion = 0;
+    for (const step of sorted) {
       if (step.version <= 0) {
         throw new Error(`Migration version must be positive: ${step.version}`);
       }
-      if (prev && step.version <= prev.version) {
+      if (prevVersion > 0 && step.version <= prevVersion) {
         throw new Error(`Duplicate or non-monotonic migration version: ${step.version}`);
       }
+      prevVersion = step.version;
     }
 
     const latestVersion = sorted.at(-1)?.version ?? 0;
