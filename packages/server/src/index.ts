@@ -1,5 +1,10 @@
 export { createAppContext, type AppContext } from './app-context.js';
 export {
+  loadServerConfig,
+  type LoadServerConfigOptions,
+  type LoadedServerConfig,
+} from './config-loader.js';
+export {
   ChannelRouter,
   type BindChannelInput,
   type ChannelRouterOptions,
@@ -27,10 +32,21 @@ export {
   type ParsedCronExpression,
 } from './orchestration/cron-expr.js';
 export {
+  DurableTurnBridge,
+  type DurableBridgeSubmitInput,
+} from './orchestration/durable-bridge.js';
+export {
   HostModelProxy,
   type HostModelProxyInvokeInput,
   type HostModelProxyOptions,
 } from './orchestration/host-model-proxy.js';
+export {
+  CreateProviderInputSchema,
+  ProviderRegistry,
+  type CreateProviderInput,
+  type ProviderPublicRecord,
+  type ProviderRegistryOptions,
+} from './providers/provider-client.js';
 export {
   Scheduler,
   type CreateScheduleInput,

@@ -1,33 +1,26 @@
 import {
-  ApprovalLedger,
-  AuditSink,
-  CORE_MIGRATIONS,
-  DatabaseContext,
-  DotRegistry,
-  MemoryService,
-  MountConfinementPolicy,
-  OtlpTraceExporter,
-  OwnerProfileService,
-  RunContextSnapshotStore,
-  SecretsVault,
-  SecurityKernel,
-  UsageStore,
+  ApprovalLedger, AuditSink, CORE_MIGRATIONS, DatabaseContext, DotRegistry, MemoryService,
+  MountConfinementPolicy, OtlpTraceExporter, OwnerProfileService, RunContextSnapshotStore,
+  SecretsVault, SecurityKernel, UsageStore, type AuthPrincipal,
 } from '@yidot/core';
-import { WorkspaceIdSchema } from '@yidot/protocol';
 import {
-  GoalEngine,
-  GoalStore,
-  HandoffService,
-  MeteredModelTransport,
+  EngineKindSchema, PermissionSchema, UserRoleSchema, UserStatusSchema, WorkspaceIdSchema,
+  type StreamEvent, type UserId,
+} from '@yidot/protocol';
+import {
+  GoalEngine, GoalStore, HandoffService, MeteredModelTransport,
+  createDefaultDurableSessionManager,
 } from '@yidot/runtime-durable';
 import { z } from 'zod';
 import { ChannelRouter } from './channels/channel-router.js';
 import { HttpWsGateway } from './http/gateway.js';
 import { CodingProcessLauncher } from './orchestration/coding-launcher.js';
+import { DurableTurnBridge } from './orchestration/durable-bridge.js';
 import { HostModelProxy } from './orchestration/host-model-proxy.js';
 import { Scheduler } from './orchestration/scheduler.js';
 import { SessionQueue } from './orchestration/session-queue.js';
 import { TurnOrchestrator } from './orchestration/turn-orchestrator.js';
+import { ProviderRegistry } from './providers/provider-client.js';
 import { RoomService } from './rooms/room-service.js';
 import type { ServerConfig, ShutdownPhase } from './types.js';
 
@@ -45,6 +38,8 @@ export interface AppContext {
   readonly snapshots: RunContextSnapshotStore;
   readonly goals: GoalEngine;
   readonly handoffs: HandoffService;
+  readonly durableBridge: DurableTurnBridge;
+  readonly providers: ProviderRegistry;
   readonly queue: SessionQueue;
   readonly scheduler: Scheduler;
   readonly channels: ChannelRouter;
@@ -52,12 +47,40 @@ export interface AppContext {
   readonly modelProxy: HostModelProxy;
   readonly orchestrator: TurnOrchestrator;
   readonly gateway: HttpWsGateway;
+  start(options: { readonly host: string; readonly port: number }): Promise<{
+    readonly port: number;
+    readonly proxyBaseUrl: string;
+  }>;
   shutdown(): Promise<readonly ShutdownPhase[]>;
+}
+
+const LiveUserRowSchema = z.object({
+  role: UserRoleSchema,
+  status: UserStatusSchema,
+  permissions_json: z.string(),
+});
+
+function loadInternalPrincipal(db: DatabaseContext, userId: UserId, surface: AuthPrincipal['surface']): AuthPrincipal | null {
+  const raw: unknown = db
+    .prepareCached('SELECT role, status, permissions_json FROM users WHERE id = ?')
+    .get(userId);
+  if (raw === undefined) return null;
+  const row = LiveUserRowSchema.parse(raw);
+  if (row.status !== 'active') return null;
+  const parsedPerms = z.array(PermissionSchema).parse(JSON.parse(row.permissions_json));
+  return Object.freeze({
+    userId,
+    role: row.role,
+    status: row.status,
+    permissions: new Set(parsedPerms),
+    authSessionId: `internal:${surface}:${userId}`,
+    surface,
+  });
 }
 
 /**
  * Single explicit composition root (L7 -> L6 -> L2 -> L3 -> L5 -> L1, zero global singletons).
- * Implements idempotent 5-phase reverse-order graceful shutdown.
+ * Wires real ProviderRegistry, DurableSessionManager, Scheduler, ChannelRouter, and live WS push.
  */
 export function createAppContext(config: ServerConfig): AppContext {
   const now = (): Date => new Date();
@@ -93,74 +116,125 @@ export function createAppContext(config: ServerConfig): AppContext {
   const ownerProfile = new OwnerProfileService({ db, security, audit, now });
   const snapshots = new RunContextSnapshotStore();
 
-  // L5: Goals, Handoffs, MeteredModelTransport
+  // L5: Goals, Handoffs, MeteredModelTransport, real DurableSessionManager
   const goals = new GoalEngine(new GoalStore(db));
   const handoffs = new HandoffService(db, now);
   const transport = new MeteredModelTransport({ now: () => Date.now() });
+  const durableManager = createDefaultDurableSessionManager({
+    mainDb: db,
+    storageDir: config.durableStorageDir,
+  });
+  const durableBridge = new DurableTurnBridge(durableManager);
 
-  // L1: Queue, Proxy, Launcher, Orchestrator, Scheduler, Channels, Rooms, Gateway
+  // L1: Providers, Queue, Proxy, Launcher, Orchestrator, Scheduler, Channels, Rooms, Gateway
+  const providers = new ProviderRegistry({
+    db,
+    vault,
+    allowInsecureLoopback: config.allowInsecureLoopbackProviders ?? false,
+    now,
+  });
   const queue = new SessionQueue({ maxConcurrentContainers: config.maxConcurrentContainers });
   const modelProxy = new HostModelProxy({
     transport,
     security,
-    invokeProvider: () =>
-      Promise.reject(new Error('No live LLM provider driver configured in offline AppContext')),
+    invokeProvider: (input) => providers.invoke(input),
   });
   const codingLauncher = new CodingProcessLauncher({ cliPath: config.runnerCliPath });
+
+  let broadcastFn: (ownerUserId: UserId, event: StreamEvent) => number = () => 0;
   const orchestrator = new TurnOrchestrator({
-    db,
-    security,
-    dots,
-    memory,
-    snapshots,
-    usage,
-    audit,
-    queue,
-    modelProxy,
-    codingLauncher,
+    db, security, dots, memory, snapshots, usage, audit, queue, modelProxy, codingLauncher,
     mountPolicy,
-    durableSubmit: () => Promise.resolve({ receiptId: 'ir_pending', text: 'durable accepted' }),
+    getDefaultProviderId: () => providers.getDefaultProviderId(),
+    onStreamEvent: (ownerUserId, event) => {
+      broadcastFn(ownerUserId, event);
+    },
+    durableSubmit: (input) => durableBridge.submit(input),
     now,
   });
+
   const scheduler = new Scheduler({
     db,
     security,
     now,
-    executeRun: () => Promise.resolve(),
+    executeRun: async (job) => {
+      if (job.goalId !== null && job.leaseToken !== null) {
+        goals.recordScheduledRun({
+          goalId: job.goalId,
+          leaseToken: job.leaseToken,
+          verifyLease: (gId, tok) => scheduler.verifyGoalLease(gId, tok),
+        });
+      }
+      if (job.sessionId !== null) {
+        const actor = loadInternalPrincipal(db, job.ownerUserId, 'tool_ipc');
+        if (actor !== null) {
+          await orchestrator.handleTurn(actor, job.sessionId, {
+            content: job.prompt,
+            requestId: `sched:${job.runId}`,
+            visibility: 'web_only',
+          });
+        }
+      }
+    },
   });
-  const channels = new ChannelRouter({ db, vault, security, now });
+
+  const channels = new ChannelRouter({
+    db,
+    vault,
+    security,
+    now,
+    onInboundTurn: async (payload) => {
+      if (payload.sessionId === null) return;
+      const actor = loadInternalPrincipal(db, payload.ownerUserId, 'channel');
+      if (actor === null) return;
+      const result = await orchestrator.handleTurn(actor, payload.sessionId, {
+        content: payload.text,
+        requestId: `ch:${payload.channelContext.messageId}`,
+        visibility: 'shared',
+      });
+      channels.enqueueOutbound({
+        channelAccountId: payload.channelContext.channelAccountId,
+        idempotencyKey: `chout:${payload.channelContext.messageId}`,
+        externalAddress: payload.channelContext.externalAddress,
+        text: result.replyText,
+        turnId: result.turnId,
+        replyToMessageId: payload.channelContext.messageId,
+      });
+    },
+  });
+
   const rooms = new RoomService({ db, security, approvals, handoffs, now });
 
   const gateway = new HttpWsGateway({
     allowedOrigins: config.allowedOrigins,
     services: {
-      db,
-      security,
-      dots,
-      memory,
-      ownerProfile,
-      approvals,
-      queue,
-      orchestrator,
-      scheduler,
-      goals,
-      rooms,
-      channels,
+      db, security, dots, memory, ownerProfile, approvals, queue, orchestrator,
+      scheduler, goals, rooms, channels, providers,
       stopSession: async (sessionId) => {
-        const raw: unknown = db.prepareCached('SELECT workspace_id FROM sessions WHERE id = ?').get(sessionId);
-        if (raw !== undefined) {
-          const row = z.object({ workspace_id: WorkspaceIdSchema }).parse(raw);
-          const handle = await queue.quiesce({
-            workspaceId: row.workspace_id,
-            sessionId,
-            scope: 'session',
-          });
-          handle.release();
+        const raw: unknown = db
+          .prepareCached('SELECT workspace_id, engine_kind FROM sessions WHERE id = ?')
+          .get(sessionId);
+        if (raw === undefined) return;
+        const row = z.object({ workspace_id: WorkspaceIdSchema, engine_kind: EngineKindSchema }).parse(raw);
+        if (row.engine_kind === 'durable') {
+          await durableBridge.stopSession(sessionId);
+          return;
         }
+        const handle = await queue.quiesce({ workspaceId: row.workspace_id, sessionId, scope: 'session' });
+        handle.release();
       },
       now,
     },
   });
+  broadcastFn = (ownerUserId, event) => gateway.broadcastStreamEvent(ownerUserId, event);
+
+  const start = async (options: { readonly host: string; readonly port: number }) => {
+    await modelProxy.start();
+    scheduler.recoverOnBoot();
+    channels.recoverStaleOutbox();
+    const port = await gateway.listen(options.port, options.host);
+    return { port, proxyBaseUrl: modelProxy.baseUrl };
+  };
 
   let shutdownPromise: Promise<readonly ShutdownPhase[]> | null = null;
   const shutdown = (): Promise<readonly ShutdownPhase[]> => {
@@ -168,28 +242,24 @@ export function createAppContext(config: ServerConfig): AppContext {
     shutdownPromise = (async () => {
       const completed: ShutdownPhase[] = [];
 
-      // Phase 1: Pause inbound HTTP/WS & external channel adapters
       gateway.pauseInbound();
       await channels.pauseAllInbound();
       completed.push('pause_inbound');
 
-      // Phase 2: Drain scheduler
       await scheduler.stop();
       completed.push('drain_scheduler');
 
-      // Phase 3: Stop active runtimes & disconnect channels
       await queue.stopAll();
+      await durableBridge.closeAll();
       await channels.disconnectAll();
       await gateway.close();
       completed.push('stop_runtimes');
 
-      // Phase 4: Flush telemetry (bounded <= 3s inside OtlpTraceExporter)
       if (otlp !== null) {
         await otlp.shutdown();
       }
       completed.push('flush_telemetry');
 
-      // Phase 5: Zeroize secrets, close proxy & SQLite DB
       await modelProxy.close();
       vault.close();
       db.close();
@@ -202,7 +272,7 @@ export function createAppContext(config: ServerConfig): AppContext {
 
   return {
     db, vault, security, audit, usage, otlp, approvals, dots, memory, ownerProfile,
-    snapshots, goals, handoffs, queue, scheduler, channels, rooms, modelProxy,
-    orchestrator, gateway, shutdown,
+    snapshots, goals, handoffs, durableBridge, providers, queue, scheduler, channels,
+    rooms, modelProxy, orchestrator, gateway, start, shutdown,
   };
 }

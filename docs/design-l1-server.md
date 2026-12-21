@@ -394,3 +394,12 @@ stateDiagram-v2
 
 - **状态更新**：L1 控制面全套模块（`cron-expr.ts`、`scheduler.ts`、`channels/mock-adapter.ts`、`channels/channel-router.ts`、`rooms/room-service.ts`、`http/{http-utils,routes-core,routes-work,gateway}.ts`、`app-context.ts`）已在 Slice 4 落地。
 - **离线替代选型**：使用 Node 24 原生 `node:http` + 已安装 `ws@8.23.4`（配合零 `any` 声明 [ws.d.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/ws.d.ts)）替代 `hono`/`@hono/node-server`；使用零依赖 5 字段 UTC [cron-expr.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/cron-expr.ts) 替代 `cron-parser`，保持零外部 npm 新增依赖。
+
+---
+
+## 九、Slice 5A 实施同步记录（全量后端真接线与独立 CLI）
+
+- **真实 Provider HTTP 客户端**：[provider-client.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/providers/provider-client.ts)（Anthropic Messages / OpenAI Chat Completions，API Key 经 `SecretsVault` 加密存库、仅在单次 `invoke` 作用域解密、错误回显脱敏、零重试、诚实 `reportedCostUsd: null`），并暴露 `GET/POST /api/admin/providers`。
+- **L5 Durable 工厂隔离**：在 `@yidot/runtime-durable` 新增 `createDefaultDurableSessionManager()`，封装 `@earendil-works/pi-durable`/`pi-ai` 默认构造，确保 `@yidot/server` 零直导 `@earendil-works/*`；由 [durable-bridge.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/durable-bridge.ts) 统一管理 `verifyAndActivate`、`submitInput`、`StopOnly` 与停机 `closeAll()`。
+- **新建会话初始指纹不变量**：`POST /api/workspaces/:id/sessions` 必须调用 `TurnOrchestrator.computeInitialSessionConfig(wsId)` 写入真实默认 `provider_id` 与匹配的 `config_fingerprint`，否则新建 Durable 会话首次激活必触发 `CONFIG_FINGERPRINT_DRIFT`。
+- **独立启动入口**：[config-loader.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/config-loader.ts) 实现 `PersistedConfig > Env > Defaults`（首启生成 `0600` 32 字节 `master.key` 与默认拒绝 `mount-allowlist.json`），[cli.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/cli.ts) 使用 `StructuredLogger`（零 `console.*`）启动并处理 `SIGINT`/`SIGTERM` 五阶段逆序停机。

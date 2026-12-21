@@ -15,6 +15,7 @@ import {
   toUtcIsoTimestamp,
 } from '@yidot/protocol';
 import { z } from 'zod';
+import { CreateProviderInputSchema } from '../providers/provider-client.js';
 import { readJsonBody, sendJson, type RouteServices } from './http-utils.js';
 
 const CreateDotSchema = z.object({
@@ -76,6 +77,19 @@ export async function handleWorkRoutes(
   urlPath: string,
 ): Promise<boolean> {
   const method = req.method ?? 'GET';
+
+  if (method === 'GET' && urlPath === '/api/admin/providers') {
+    const actor = services.security.authenticateCookie(req.headers.cookie, 'http');
+    sendJson(res, 200, { providers: services.providers.listProviders(actor) });
+    return true;
+  }
+
+  if (method === 'POST' && urlPath === '/api/admin/providers') {
+    const actor = services.security.authenticateCookie(req.headers.cookie, 'http');
+    const body = CreateProviderInputSchema.parse(await readJsonBody(req));
+    sendJson(res, 201, services.providers.createProvider(actor, body));
+    return true;
+  }
 
   if (method === 'POST' && urlPath === '/api/dots') {
     const actor = services.security.authenticateCookie(req.headers.cookie, 'http');

@@ -1,8 +1,13 @@
+import { createModels } from '@earendil-works/pi-ai/models';
+import { createRegistry } from '@earendil-works/pi-durable';
+import type { DatabaseContext } from '@yidot/core';
 import { watchConversationRuntimeEvents } from './event-projector.js';
 import { InputLedgerStore } from './input-ledger.js';
+import { DurableOwnershipRegistry } from './ownership.js';
 import { QueueControlEngine } from './queue-control.js';
 import { DurableReconciler } from './reconciler.js';
 import type { ActivatedSessionHooks, ReconcileHook } from './session-handles.js';
+import { DurableSessionManager } from './session-pool.js';
 
 export { DurableOwnershipRegistry } from './ownership.js';
 export {
@@ -134,4 +139,33 @@ export function createDefaultDurableHooks(
     reconciler: effectiveReconciler,
     activated,
   };
+}
+
+export interface DefaultDurableManagerOptions {
+  readonly mainDb: DatabaseContext;
+  readonly storageDir: string;
+  readonly maxWarmSessions?: number;
+  readonly idleCloseMs?: number;
+}
+
+/**
+ * Convenience factory encapsulating pi-durable/pi-ai defaults inside `@yidot/runtime-durable`
+ * so `@yidot/server` never imports `@earendil-works/*` directly.
+ */
+export function createDefaultDurableSessionManager(
+  options: DefaultDurableManagerOptions,
+): DurableSessionManager {
+  const ownership = new DurableOwnershipRegistry(options.mainDb);
+  const hooks = createDefaultDurableHooks();
+  return new DurableSessionManager({
+    mainDb: options.mainDb,
+    storageDir: options.storageDir,
+    ownership,
+    models: createModels(),
+    registry: createRegistry(),
+    reconcileHook: hooks.reconciler,
+    activatedHooks: hooks.activated,
+    ...(options.maxWarmSessions !== undefined ? { maxWarmSessions: options.maxWarmSessions } : {}),
+    ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
+  });
 }

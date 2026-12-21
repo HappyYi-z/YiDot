@@ -251,11 +251,12 @@ export async function handleCoreRoutes(
     const body = CreateSessionSchema.parse(await readJsonBody(req));
     const sessId = parseSessionId(`sess_${crypto.randomUUID()}`);
     const nowIso = toUtcIsoTimestamp(services.now());
+    const initCfg = services.orchestrator.computeInitialSessionConfig(wsId);
     services.db.prepareCached(
-      `INSERT INTO sessions(id, workspace_id, owner_user_id, title, engine_kind, runtime_state, config_fingerprint, runtime_revision, fence_epoch, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'ready', ?, 1, 0, ?, ?)`,
-    ).run(sessId, wsId, actor.userId, body.title, body.engineKind, '0'.repeat(64), nowIso, nowIso);
-    sendJson(res, 201, { sessionId: sessId, workspaceId: wsId, title: body.title, engineKind: body.engineKind });
+      `INSERT INTO sessions(id, workspace_id, owner_user_id, title, engine_kind, runtime_state, provider_id, config_fingerprint, runtime_revision, fence_epoch, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, 1, 0, ?, ?)`,
+    ).run(sessId, wsId, actor.userId, body.title, body.engineKind, initCfg.providerId, initCfg.configFingerprint, nowIso, nowIso);
+    sendJson(res, 201, { sessionId: sessId, workspaceId: wsId, title: body.title, engineKind: body.engineKind, providerId: initCfg.providerId });
     return true;
   }
 

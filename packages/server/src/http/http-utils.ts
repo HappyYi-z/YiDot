@@ -15,6 +15,7 @@ import type { ChannelRouter } from '../channels/channel-router.js';
 import type { Scheduler } from '../orchestration/scheduler.js';
 import type { SessionQueue } from '../orchestration/session-queue.js';
 import type { TurnOrchestrator } from '../orchestration/turn-orchestrator.js';
+import type { ProviderRegistry } from '../providers/provider-client.js';
 import type { RoomService } from '../rooms/room-service.js';
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
@@ -32,6 +33,7 @@ export interface RouteServices {
   readonly goals: GoalEngine;
   readonly rooms: RoomService;
   readonly channels: ChannelRouter;
+  readonly providers: ProviderRegistry;
   readonly stopSession: (sessionId: SessionId) => Promise<void>;
   readonly now: () => Date;
 }
