@@ -153,4 +153,5 @@ export interface ServerConfig {
   readonly otlpAllowInsecureLoopback?: boolean;
   readonly otlpAuthHeader?: string;
   readonly allowInsecureLoopbackProviders?: boolean;
+  readonly staticWebDir?: string;
 }

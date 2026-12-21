@@ -1,0 +1,17 @@
+{
+  "name": "YiDot",
+  "short_name": "YiDot",
+  "description": "Self-hosted personal AI assistant",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFFFFF",
+  "theme_color": "#002FA7",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

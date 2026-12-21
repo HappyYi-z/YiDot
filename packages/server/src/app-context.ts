@@ -142,10 +142,25 @@ export function createAppContext(config: ServerConfig): AppContext {
   const codingLauncher = new CodingProcessLauncher({ cliPath: config.runnerCliPath });
 
   let broadcastFn: (ownerUserId: UserId, event: StreamEvent) => number = () => 0;
+  let getLatestSeqFn: (sessionId: string) => number = () => 0;
   const orchestrator = new TurnOrchestrator({
     db, security, dots, memory, snapshots, usage, audit, queue, modelProxy, codingLauncher,
+    approvals,
     mountPolicy,
     getDefaultProviderId: () => providers.getDefaultProviderId(),
+    getLatestSeq: (sid) => getLatestSeqFn(sid),
+    getDurableQueue: (sid) => {
+      const snap = durableBridge.getCachedSnapshot(sid);
+      if (snap === null) return null;
+      return {
+        scheduling: snap.scheduling,
+        fenceEpoch: snap.fenceEpoch,
+        runtimeState: snap.runtimeState,
+        liveTaskIds: [...snap.liveTaskIds],
+        pendingSubmissionCount: snap.pendingSubmissionCount,
+        queueDigest: snap.queueDigest,
+      };
+    },
     onStreamEvent: (ownerUserId, event) => {
       broadcastFn(ownerUserId, event);
     },
@@ -207,9 +222,23 @@ export function createAppContext(config: ServerConfig): AppContext {
 
   const gateway = new HttpWsGateway({
     allowedOrigins: config.allowedOrigins,
+    ...(config.staticWebDir !== undefined ? { staticWebDir: config.staticWebDir } : {}),
     services: {
-      db, security, dots, memory, ownerProfile, approvals, queue, orchestrator,
+      db, security, dots, memory, ownerProfile, approvals, usage, queue, orchestrator,
       scheduler, goals, rooms, channels, providers,
+      durableQueueControl: async (actor, sessionId, request) => {
+        const expected = orchestrator.getExpectedConfigFingerprint(actor, sessionId);
+        return durableBridge.applyQueueControl({
+          sessionId,
+          ownerUserId: expected.ownerUserId,
+          expectedConfigFingerprint: expected.configFingerprint,
+          verifyOwnerAndAcl: () => {
+            security.authorizeResource(actor, { kind: 'session', id: sessionId }, 'modify');
+            return Promise.resolve();
+          },
+          request,
+        });
+      },
       stopSession: async (sessionId) => {
         const raw: unknown = db
           .prepareCached('SELECT workspace_id, engine_kind FROM sessions WHERE id = ?')
@@ -227,6 +256,7 @@ export function createAppContext(config: ServerConfig): AppContext {
     },
   });
   broadcastFn = (ownerUserId, event) => gateway.broadcastStreamEvent(ownerUserId, event);
+  getLatestSeqFn = (sessionId) => gateway.getLatestSeq(sessionId);
 
   const start = async (options: { readonly host: string; readonly port: number }) => {
     await modelProxy.start();

@@ -2,14 +2,16 @@ import crypto from 'node:crypto';
 import type http from 'node:http';
 import type {
   ApprovalLedger,
+  AuthPrincipal,
   DatabaseContext,
   DotRegistry,
   MemoryService,
   OwnerProfileService,
   SecurityKernel,
+  UsageStore,
 } from '@yidot/core';
 import { YiDotError, type SessionId } from '@yidot/protocol';
-import type { GoalEngine } from '@yidot/runtime-durable';
+import type { GoalEngine, QueueControlReceipt, QueueControlRequest } from '@yidot/runtime-durable';
 import { z } from 'zod';
 import type { ChannelRouter } from '../channels/channel-router.js';
 import type { Scheduler } from '../orchestration/scheduler.js';
@@ -27,6 +29,7 @@ export interface RouteServices {
   readonly memory: MemoryService;
   readonly ownerProfile: OwnerProfileService;
   readonly approvals: ApprovalLedger;
+  readonly usage: UsageStore;
   readonly queue: SessionQueue;
   readonly orchestrator: TurnOrchestrator;
   readonly scheduler: Scheduler;
@@ -34,6 +37,11 @@ export interface RouteServices {
   readonly rooms: RoomService;
   readonly channels: ChannelRouter;
   readonly providers: ProviderRegistry;
+  readonly durableQueueControl?: (
+    actor: AuthPrincipal,
+    sessionId: SessionId,
+    request: QueueControlRequest,
+  ) => Promise<QueueControlReceipt>;
   readonly stopSession: (sessionId: SessionId) => Promise<void>;
   readonly now: () => Date;
 }

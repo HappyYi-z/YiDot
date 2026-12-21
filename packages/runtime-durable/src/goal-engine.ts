@@ -2,6 +2,7 @@ import {
   YiDotError,
   type GoalId,
   type SchedulerLeaseToken,
+  type UserId,
 } from '@yidot/protocol';
 import { GoalStore, type CreateGoalParams } from './goal-store.js';
 import {
@@ -45,6 +46,10 @@ export class GoalEngine {
 
   createGoal(params: CreateGoalParams): GoalRecord {
     return this.store.create(params);
+  }
+
+  listGoals(ownerUserId: UserId): readonly GoalRecord[] {
+    return this.store.listByOwner(ownerUserId);
   }
 
   recordScheduledRun(input: {

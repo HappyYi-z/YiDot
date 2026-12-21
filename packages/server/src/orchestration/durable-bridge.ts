@@ -5,7 +5,13 @@ import {
   type Sha256Hex,
   type UserId,
 } from '@yidot/protocol';
-import type { ActivatedDurableSession, DurableSessionManager } from '@yidot/runtime-durable';
+import type {
+  ActivatedDurableSession,
+  DurableSessionManager,
+  DurableSessionSnapshot,
+  QueueControlReceipt,
+  QueueControlRequest,
+} from '@yidot/runtime-durable';
 
 export interface DurableBridgeSubmitInput {
   readonly sessionId: SessionId;
@@ -16,6 +22,14 @@ export interface DurableBridgeSubmitInput {
   readonly verifyOwnerAndAcl: () => Promise<void>;
 }
 
+export interface DurableBridgeQueueControlInput {
+  readonly sessionId: SessionId;
+  readonly ownerUserId: UserId;
+  readonly expectedConfigFingerprint: Sha256Hex;
+  readonly verifyOwnerAndAcl: () => Promise<void>;
+  readonly request: QueueControlRequest;
+}
+
 /**
  * Coordinates per-session ActivatedDurableSession handles over L5 DurableSessionManager.
  * Enforces verify-before-activate (INV-L5-02), StopOnly teardown (INV-L6-08),
@@ -24,15 +38,64 @@ export interface DurableBridgeSubmitInput {
 export class DurableTurnBridge {
   private readonly manager: DurableSessionManager;
   private readonly activeSessions = new Map<SessionId, ActivatedDurableSession>();
+  private readonly lastSnapshots = new Map<SessionId, DurableSessionSnapshot>();
 
   constructor(manager: DurableSessionManager) {
     this.manager = manager;
+  }
+
+  getCachedSnapshot(sessionId: SessionId): DurableSessionSnapshot | null {
+    return this.lastSnapshots.get(sessionId) ?? null;
   }
 
   async submit(input: DurableBridgeSubmitInput): Promise<{
     readonly receiptId: string;
     readonly text: string;
   }> {
+    const session = await this.ensureActivated(input);
+    const admitted = await session.submitInput({
+      requestId: parseRequestId(input.requestId),
+      content: input.content,
+    });
+    const snap = await session.inspect();
+    this.lastSnapshots.set(input.sessionId, snap);
+    const text =
+      admitted.deduplicated
+        ? `durable replayed (${admitted.receipt.state})`
+        : `durable accepted (${admitted.receipt.state})`;
+    return {
+      receiptId: admitted.receipt.inputId,
+      text,
+    };
+  }
+
+  async applyQueueControl(input: DurableBridgeQueueControlInput): Promise<QueueControlReceipt> {
+    const session = await this.ensureActivated(input);
+    const receipt = await session.applyQueueControl(input.request);
+    const snap = await session.inspect();
+    this.lastSnapshots.set(input.sessionId, snap);
+    return receipt;
+  }
+
+  async stopSession(sessionId: SessionId): Promise<void> {
+    this.activeSessions.delete(sessionId);
+    this.lastSnapshots.delete(sessionId);
+    const stopOnly = await this.manager.openStopOnly(sessionId);
+    await stopOnly.abortAllAndClose();
+  }
+
+  async closeAll(): Promise<void> {
+    this.activeSessions.clear();
+    this.lastSnapshots.clear();
+    await this.manager.closeAll();
+  }
+
+  private async ensureActivated(input: {
+    readonly sessionId: SessionId;
+    readonly ownerUserId: UserId;
+    readonly expectedConfigFingerprint: Sha256Hex;
+    readonly verifyOwnerAndAcl: () => Promise<void>;
+  }): Promise<ActivatedDurableSession> {
     let session = this.activeSessions.get(input.sessionId);
     if (session === undefined) {
       const unverified = await this.manager.openForVerification(input.sessionId);
@@ -53,29 +116,6 @@ export class DurableTurnBridge {
       session = outcome.session;
       this.activeSessions.set(input.sessionId, session);
     }
-
-    const admitted = await session.submitInput({
-      requestId: parseRequestId(input.requestId),
-      content: input.content,
-    });
-    const text =
-      admitted.deduplicated
-        ? `durable replayed (${admitted.receipt.state})`
-        : `durable accepted (${admitted.receipt.state})`;
-    return {
-      receiptId: admitted.receipt.inputId,
-      text,
-    };
-  }
-
-  async stopSession(sessionId: SessionId): Promise<void> {
-    this.activeSessions.delete(sessionId);
-    const stopOnly = await this.manager.openStopOnly(sessionId);
-    await stopOnly.abortAllAndClose();
-  }
-
-  async closeAll(): Promise<void> {
-    this.activeSessions.clear();
-    await this.manager.closeAll();
+    return session;
   }
 }

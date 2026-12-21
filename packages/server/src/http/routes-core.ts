@@ -105,10 +105,15 @@ export async function handleCoreRoutes(
       ).run(userId, body.username, body.displayName, passwordHash, assignedRole, nowIso, nowIso);
       const promptsJson = JSON.stringify({ identity: 'You are YiDot.', soul: 'Direct and precise.', workflow: 'Verify empirically.', tools: 'Use minimal tools.' });
       const policyJson = JSON.stringify({ managedSkills: { mode: 'inherit' }, hostSkills: { mode: 'disabled' }, hostContextEnabled: false, allowedMcpServerIds: [], autoCompactEnabled: true });
+      const identityHash = computeSha256Hex(promptsJson);
       services.db.prepareCached(
         `INSERT INTO dots(id, owner_user_id, display_name, is_default, version, prompts_json, policy_json, identity_hash, status, created_at, updated_at)
          VALUES (?, ?, 'YiDot', 1, 1, ?, ?, ?, 'active', ?, ?)`,
-      ).run(dotId, userId, promptsJson, policyJson, computeSha256Hex(promptsJson), nowIso, nowIso);
+      ).run(dotId, userId, promptsJson, policyJson, identityHash, nowIso, nowIso);
+      services.db.prepareCached(
+        `INSERT INTO dot_prompt_versions(id, dot_id, version, prompts_json, identity_hash, created_at)
+         VALUES (?, ?, 1, ?, ?, ?)`,
+      ).run(`dpv_${crypto.randomUUID()}`, dotId, promptsJson, identityHash, nowIso);
       // Bootstrap Home Workspace with 0 empty sessions.
       services.db.prepareCached(
         `INSERT INTO workspaces(id, owner_user_id, dot_id, name, dir_name, execution_mode, is_home, onboarding_state, onboarding_revision, memory_store_revision, created_at, updated_at)
@@ -151,7 +156,16 @@ export async function handleCoreRoutes(
 
   if (method === 'GET' && urlPath === '/api/auth/me') {
     const actor = services.security.authenticateCookie(req.headers.cookie, 'http');
-    sendJson(res, 200, { userId: actor.userId, role: actor.role, status: actor.status });
+    const row = z.object({ username: z.string(), display_name: z.string() }).parse(
+      services.db.prepareCached('SELECT username, display_name FROM users WHERE id = ?').get(actor.userId),
+    );
+    sendJson(res, 200, {
+      userId: actor.userId,
+      username: row.username,
+      displayName: row.display_name,
+      role: actor.role,
+      status: actor.status,
+    });
     return true;
   }
 
@@ -266,7 +280,7 @@ export async function handleCoreRoutes(
     const wsId = parseWorkspaceId(decodeURIComponent(m[1]));
     services.security.authorizeResource(actor, { kind: 'workspace', id: wsId }, 'read');
     const rows = services.db.prepareCached(
-      `SELECT id AS sessionId, title, engine_kind AS engineKind, runtime_state AS runtimeState FROM sessions WHERE workspace_id = ? ORDER BY updated_at DESC`,
+      `SELECT id AS sessionId, workspace_id AS workspaceId, title, engine_kind AS engineKind, runtime_state AS runtimeState, updated_at AS updatedAt FROM sessions WHERE workspace_id = ? ORDER BY updated_at DESC`,
     ).all(wsId);
     sendJson(res, 200, { sessions: rows });
     return true;

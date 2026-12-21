@@ -132,7 +132,12 @@ export function loadServerConfig(options: LoadServerConfigOptions = {}): LoadedS
 
   const host = persisted.host ?? envHost ?? '127.0.0.1';
   const port = persisted.port ?? envPort ?? 3000;
-  const allowedOrigins = persisted.allowedOrigins ?? envOrigins ?? ['http://127.0.0.1:5173', 'http://localhost:5173'];
+  const defaultOrigins = [
+    'http://127.0.0.1:5173',
+    'http://localhost:5173',
+    ...(port > 0 ? [`http://${host}:${port}`, `http://localhost:${port}`] : []),
+  ];
+  const allowedOrigins = persisted.allowedOrigins ?? envOrigins ?? defaultOrigins;
   const defaultEngineKind = persisted.defaultEngineKind ?? envEngine ?? 'coding';
   const maxConcurrentContainers = persisted.maxConcurrentContainers ?? envMaxContainers ?? 4;
 
@@ -143,6 +148,14 @@ export function loadServerConfig(options: LoadServerConfigOptions = {}): LoadedS
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const defaultRunnerCliPath = path.resolve(moduleDir, '../../runner-coding/dist/cli.js');
   const runnerCliPath = options.runnerCliPath ?? (env.YIDOT_RUNNER_CLI_PATH?.trim() || defaultRunnerCliPath);
+  const defaultWebDistDir = path.resolve(moduleDir, '../../web/dist/app');
+  const envWebDistDir = env.YIDOT_WEB_DIST_DIR?.trim() || undefined;
+  const staticWebDir =
+    envWebDistDir !== undefined
+      ? path.resolve(envWebDistDir)
+      : fs.existsSync(path.join(defaultWebDistDir, 'index.html'))
+        ? defaultWebDistDir
+        : undefined;
 
   const otlpEndpoint = persisted.otlpEndpoint ?? (env.YIDOT_OTLP_ENDPOINT?.trim() || undefined);
   const otlpAllowInsecureLoopback =
@@ -163,6 +176,7 @@ export function loadServerConfig(options: LoadServerConfigOptions = {}): LoadedS
     ...(otlpEndpoint !== undefined ? { otlpEndpoint } : {}),
     otlpAllowInsecureLoopback,
     allowInsecureLoopbackProviders,
+    ...(staticWebDir !== undefined ? { staticWebDir } : {}),
   };
 
   return { host, port, dataDir, serverConfig };

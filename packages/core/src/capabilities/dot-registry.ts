@@ -232,6 +232,18 @@ export class DotRegistry {
     return record;
   }
 
+  listByOwner(ownerUserId: UserId): readonly DotProfileRecord[] {
+    const rows = this.db
+      .prepareCached(
+        `SELECT id, owner_user_id, display_name, avatar_emoji, avatar_color, avatar_shape,
+                is_default, version, prompts_json, policy_json, identity_hash, status, created_at, updated_at
+         FROM dots WHERE owner_user_id = ? AND status = 'active'
+         ORDER BY is_default DESC, created_at ASC`,
+      )
+      .all(ownerUserId);
+    return rows.map((raw) => rowToDotRecord(raw));
+  }
+
   listPromptVersions(dotId: DotId): readonly DotPromptVersionRecord[] {
     const rows = this.db
       .prepareCached(

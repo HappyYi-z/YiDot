@@ -6,3 +6,5 @@ export * from './events.js';
 export * from './memory.js';
 export * from './prompt.js';
 export * from './runner-ipc.js';
+export * from './web-api.js';
+export * from './web-api-work.js';

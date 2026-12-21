@@ -1,6 +1,6 @@
 # DESIGN-WEB：`packages/web` Conversation-First Web/PWA 前端架构设计
 
-- **状态**：`Proposed`（纯架构设计，待用户确认后进入业务实现）
+- **状态**：`Implemented (Slice 5B)`（核心契约、状态核、Swiss 双平面 UI、PWA 壳与全栈 E2E 已落地并通过门禁；实机浏览器视觉/SW 注册待后续人工或 Playwright 验收）
 - **关联契约**：[`ARCH-CONTRACT.md`](./ARCH-CONTRACT.md)（前端产品硬边界）· [`GLOSSARY.md`](./GLOSSARY.md) · [`ADR-0001-scope.md`](./ADR-0001-scope.md)（D6/D9）· [`design-l1-server.md`](./design-l1-server.md) · [`AGENTS.md`](../AGENTS.md)
 - **硬边界**（[check-boundaries.mjs](file:///d:/Yi/Desktop/YiDot/scripts/check-boundaries.mjs#L11) 与 `check:glossary` 强制）：
   - 技术栈：React 19 + Vite 6 + Tailwind v4 + Zustand + Radix UI；
@@ -320,3 +320,43 @@ stateDiagram-v2
    - 断言 `MarkdownContent` 渲染 `<script>`、`<img onerror=...>`、`[x](javascript:alert(1))` 零脚本执行且危险链接被剥离。
 4. **PWA 缓存策略验证（`packages/web/tests/pwa-sw.test.ts`）**
    - 断言 Service Worker 路由判定对 `/api/sessions/1/snapshot`、`/api/approvals`、`/api/ws` 均命中 `NetworkOnly`，仅对带哈希静态资源启用缓存。
+
+---
+
+## 八、Slice 5B 实现同步、偏差记录与启动方式
+
+### 1. 与初版设计的最小同步偏差记录
+| 项 | 初版设计假设 | 实际实现与理由 |
+| --- | --- | --- |
+| 协议 Schema 文件切分 | 单一 DTO 视图 | 新增 `packages/protocol/src/web-api.ts` 与 `web-api-work.ts`（并从 `@yidot/protocol` 导出），保持单文件 `<= 400` 行，前端 100% 复用 `@yidot/protocol` `safeParse` |
+| 状态核切分 | 单文件 `state/app-store.ts` | 拆分为 `state/app-store.ts`（鉴权/会话/WS/审批/队列）与 `state/store-actions.ts`（Memory/Work/Rooms/Settings），消除超过 400 行告警 |
+| Markdown 安全子集 | 引入第三方 Markdown 插件 | 自研纯 AST 解析器 `conversation/safe-markdown.ts` + React 元素渲染器 `SafeMarkdownView.tsx`（零 `dangerouslySetInnerHTML`，零新增依赖，严格仅放行 `https:`/`http:`/`mailto:`） |
+| 路由与导航粒度 | `memory_settings` 合并路由 | 细分为 `memory` 与 `settings` 独立路由键，使左侧导航高亮与页内 Tab 严格一一对应 |
+| 测试文件命名 | `*.test.ts` / `*.test.tsx` | 全部命名为 `packages/web/tests/*.test.ts`（DOM 测试首行 `// @vitest-environment jsdom`），直接被根 `vitest.config.ts` 与 `eslint.config.mjs` 纳管而不改动任何门禁配置 |
+| 服务端契约补齐 | 假定全量端点已存在 | 最小补齐：`GET /api/auth/me` 返回 `username`/`displayName`、`POST /api/auth/register` 同步写入 `dot_prompt_versions` v1、`GET /api/sessions/:id/snapshot` 增量返回 `session/messages/approvals/budget/latestSeq/durableQueue`、`coding` 会话 `requestId` 幂等重放与 `409 IDEMPOTENCY_CONFLICT`、新增 `routes-web.ts`（`GET/PATCH /api/dots`、`GET /api/dots/:id/versions`、`DELETE /api/workspaces/:id/memory/:memoryId`、`GET /api/goals`、`GET /api/usage/summary`、`GET /api/rooms/:id/messages`、`POST /api/sessions/:id/queue-control`）及安全静态托管 `static-web.ts`（`YIDOT_WEB_DIST_DIR`） |
+| 尚未接入的次级功能 | `CapabilitiesPage` 5 层 Skill/MCP 编辑与 Admin 邀请码/Host 撤销 | 当前仅展示已真实接通的界面（Conversation、Approvals、Context/Snapshot Integrity、Tool Trace、Durable QueueControl、Rooms/Handoff、Goals/Schedules、Memory FTS5+409 保稿、Dot 名称编辑、Usage Summary、Admin Providers），无假按钮或占位数据 |
+
+### 2. 可执行启动方式
+
+#### 开发模式（前后端热重载）
+```powershell
+# 1. 构建后端 Workspace
+npm run build
+
+# 2. 终端 A：启动后端 API/WS 服务（默认 127.0.0.1:3000）
+node packages/server/dist/cli.js
+
+# 3. 终端 B：启动 Vite 开发服务器（127.0.0.1:5173，代理 /api 与 /api/ws）
+npm run dev -w @yidot/web
+```
+
+#### 生产单端口模式（后端直接托管已构建 PWA）
+```powershell
+# 1. 构建后端与前端静态产物（产物输出至 packages/web/dist/app）
+npm run build
+npm run build -w @yidot/web
+
+# 2. 启动单进程服务（自动探测 packages/web/dist/app，亦可通过 YIDOT_WEB_DIST_DIR 指定）
+node packages/server/dist/cli.js
+# 访问 http://127.0.0.1:3000
+```

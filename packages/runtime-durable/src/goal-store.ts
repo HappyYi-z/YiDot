@@ -108,6 +108,18 @@ export class GoalStore {
     return raw === undefined ? undefined : rowToGoalRecord(GoalRowSchema.parse(raw));
   }
 
+  listByOwner(ownerUserId: UserId): readonly GoalRecord[] {
+    const rows = this.mainDb
+      .prepareCached(
+        `SELECT id, owner_user_id, workspace_id, session_id, objective, criteria_json,
+                frozen_context_digest, state, budget_max_runs, runs_used, evidence_json,
+                revision, created_at, updated_at
+         FROM goals WHERE owner_user_id = ? ORDER BY created_at DESC, id DESC`,
+      )
+      .all(ownerUserId);
+    return rows.map((raw) => rowToGoalRecord(GoalRowSchema.parse(raw)));
+  }
+
   compareAndSwapState(input: {
     readonly goalId: GoalId;
     readonly expectedRevision: number;

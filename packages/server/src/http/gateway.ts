@@ -6,7 +6,9 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { mapErrorToHttp, sendJson, type RouteServices } from './http-utils.js';
 import { handleCoreRoutes } from './routes-core.js';
+import { handleWebSupportRoutes } from './routes-web.js';
 import { handleWorkRoutes } from './routes-work.js';
+import { serveStaticWeb } from './static-web.js';
 
 const WsClientCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('subscribe'), sessionId: z.string().min(1).max(128) }),
@@ -23,6 +25,7 @@ interface WsClientEntry {
 export interface HttpWsGatewayOptions {
   readonly services: RouteServices;
   readonly allowedOrigins: readonly string[];
+  readonly staticWebDir?: string;
 }
 
 /**
@@ -33,6 +36,7 @@ export interface HttpWsGatewayOptions {
 export class HttpWsGateway {
   private readonly services: RouteServices;
   private readonly allowedOrigins: readonly string[];
+  private readonly staticWebDir: string | undefined;
   private readonly wss = new WebSocketServer({ noServer: true });
   private readonly clients = new Set<WsClientEntry>();
   private readonly sessionSeq = new Map<string, number>();
@@ -42,6 +46,11 @@ export class HttpWsGateway {
   constructor(options: HttpWsGatewayOptions) {
     this.services = options.services;
     this.allowedOrigins = [...options.allowedOrigins];
+    this.staticWebDir = options.staticWebDir;
+  }
+
+  getLatestSeq(sessionId: string): number {
+    return this.sessionSeq.get(sessionId) ?? 0;
   }
 
   get isPaused(): boolean {
@@ -117,6 +126,12 @@ export class HttpWsGateway {
         return;
       }
       if (await handleWorkRoutes(this.services, req, res, urlPath)) {
+        return;
+      }
+      if (await handleWebSupportRoutes(this.services, req, res, urlPath, parsedUrl.searchParams)) {
+        return;
+      }
+      if (this.staticWebDir !== undefined && serveStaticWeb(this.staticWebDir, req, res, urlPath)) {
         return;
       }
       sendJson(res, 404, { code: 'NOT_FOUND', message: 'Route not found' });
