@@ -3,6 +3,8 @@ import {
   SessionIdSchema,
   UtcIsoTimestampSchema,
   WorkspaceIdSchema,
+  type ChannelAccountId,
+  type ChannelBindingId,
   type EngineKind,
   type InteractionMode,
   type SessionId,
@@ -85,4 +87,69 @@ export interface SingleTurnResult {
   readonly committedCursor: MessageCursor | null;
   readonly receiptId?: string;
   readonly recordedAt: UtcIsoTimestamp;
+}
+
+/** Pure public routing metadata: MUST NEVER carry tokens, credentials, or signing secrets (INV-L1-03). */
+export interface ChannelTurnContext {
+  readonly provider: string;
+  readonly channelAccountId: ChannelAccountId;
+  readonly bindingId: ChannelBindingId;
+  readonly externalAddress: string;
+  readonly messageId: string;
+  readonly senderExternalId: string;
+  readonly isGroupChat: boolean;
+}
+
+export interface NormalizedInboundMessage {
+  readonly provider: string;
+  readonly channelAccountId: ChannelAccountId;
+  readonly externalAddress: string;
+  readonly externalMessageId: string;
+  readonly senderExternalId: string;
+  readonly senderDisplayName: string;
+  readonly isGroupChat: boolean;
+  readonly mentionedBot: boolean;
+  readonly text: string;
+  readonly timestamp: UtcIsoTimestamp;
+}
+
+export interface OutboundChannelEnvelope {
+  readonly deliveryId: string;
+  readonly idempotencyKey: string;
+  readonly channelAccountId: ChannelAccountId;
+  readonly externalAddress: string;
+  readonly text: string;
+  readonly replyToMessageId?: string;
+  readonly artifactPaths?: readonly string[];
+}
+
+/** Narrow 5-method external channel seam (zero vendor IM SDKs inside YiDot core). */
+export interface ChannelAdapter {
+  readonly provider: string;
+  connect(onInbound: (event: NormalizedInboundMessage) => Promise<void>): Promise<void>;
+  pauseInbound(): Promise<void>;
+  disconnect(): Promise<void>;
+  send(envelope: OutboundChannelEnvelope): Promise<{ readonly providerMessageId: string }>;
+}
+
+export type ShutdownPhase =
+  | 'pause_inbound'
+  | 'drain_scheduler'
+  | 'stop_runtimes'
+  | 'flush_telemetry'
+  | 'zeroize_and_close_db';
+
+export interface ServerConfig {
+  readonly dbPath: string;
+  readonly durableStorageDir: string;
+  readonly masterKeyBuffer: Uint8Array;
+  readonly masterKeyId: string;
+  readonly mountAllowlistPath: string;
+  readonly runnerCliPath: string;
+  readonly allowedOrigins: readonly string[];
+  readonly defaultEngineKind: EngineKind;
+  readonly maxConcurrentContainers: number;
+  readonly otlpEndpoint?: string;
+  readonly otlpAllowInsecureLoopback?: boolean;
+  readonly otlpAuthHeader?: string;
 }

@@ -15,6 +15,7 @@
     "@yidot/core": "0.1.0",
     "@yidot/protocol": "0.1.0",
     "@yidot/runtime-durable": "0.1.0",
+    "ws": "8.23.4",
     "zod": "4.3.6"
   }
 }

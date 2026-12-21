@@ -10,5 +10,5 @@
     { "path": "../runtime-durable" },
     { "path": "." }
   ],
-  "include": ["tests/**/*.ts"]
+  "include": ["src/ws.d.ts", "tests/**/*.ts"]
 }

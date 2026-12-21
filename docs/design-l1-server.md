@@ -387,3 +387,10 @@ stateDiagram-v2
    - 实测冷启动 `< 500 ms`、热鉴权与快照读 P95 `< 20 ms`（对齐 `ADR-0001` D5）；
    - 验证 CSWSH 缺失/`null`/跨域 `Origin` 在 WS Upgrade 阶段即 `403` 拒收；
    - 验证跨 owner 资源访问统一 `404`、Home 删除 `403`、Coding 与 Durable 双引擎通过同一网关完成全链路对话、审批与停止。
+
+---
+
+## 八、Slice 4 实施同步记录（离线零新增依赖裁决）
+
+- **状态更新**：L1 控制面全套模块（`cron-expr.ts`、`scheduler.ts`、`channels/mock-adapter.ts`、`channels/channel-router.ts`、`rooms/room-service.ts`、`http/{http-utils,routes-core,routes-work,gateway}.ts`、`app-context.ts`）已在 Slice 4 落地。
+- **离线替代选型**：使用 Node 24 原生 `node:http` + 已安装 `ws@8.23.4`（配合零 `any` 声明 [ws.d.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/ws.d.ts)）替代 `hono`/`@hono/node-server`；使用零依赖 5 字段 UTC [cron-expr.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/cron-expr.ts) 替代 `cron-parser`，保持零外部 npm 新增依赖。
