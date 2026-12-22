@@ -369,3 +369,9 @@ node packages/server/dist/cli.js
 - **鉴权与数据加载解耦**：`bootstrapAuth` 仅在 `api.getMe()` 失败时置 `unauthenticated`；`hydrateAuthenticatedShell()` 失败保留 `authenticated` 并提示重试，避免瞬时网络抖动误踢至登录页。
 - **Durable `pending` 提交提示与契约对齐**：消费 `SingleTurnResponseSchema.status === 'pending'` 显示排队提示而不伪造助手消息；服务端 `POST /api/workspaces` 补齐 `isHome: 0` 与 `onboardingState: 'skipped'`，严格满足 `WorkspaceSummarySchema`。
 - **纯状态归约拆分**：将 `reduceDeltaBatch` 与 `reduceStreamEvent` 抽至 [stream-reducer.ts](file:///d:/Yi/Desktop/YiDot/packages/web/src/state/stream-reducer.ts)，保持 `app-store.ts` `<= 400` 行。
+
+---
+
+## 十、Slice 6 实施同步记录（错误码与响应状态对齐）
+
+- `SingleTurnResponseSchema.status` 扩展为 `completed | failed | aborted | pending`；前端 [client.ts](file:///d:/Yi/Desktop/YiDot/packages/web/src/api/client.ts) 的 `humanizeError` 同步映射 `PROVIDER_ERROR`、`PROVIDER_TIMEOUT`、`TURN_ABORTED`、`TOOL_NOT_ALLOWED`、`TOOL_EXECUTION_FAILED`、`MAX_STEPS_EXCEEDED`，避免出现 `PROTOCOL_MISMATCH` 或透出底层堆栈。

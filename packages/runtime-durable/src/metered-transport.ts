@@ -1,4 +1,10 @@
-import type { PricingStatus, RunId, SessionId } from '@yidot/protocol';
+import {
+  YiDotError,
+  type ModelToolCall,
+  type PricingStatus,
+  type RunId,
+  type SessionId,
+} from '@yidot/protocol';
 
 export const DEFAULT_MODEL_TRANSPORT_TIMEOUT_MS = 60_000;
 
@@ -14,6 +20,8 @@ export interface ProviderInvokeResult {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cacheReadTokens?: number;
+  readonly toolCalls?: readonly ModelToolCall[];
+  readonly stopReason?: 'stop' | 'length' | 'tool_use';
   /**
    * Verified provider-reported USD cost; `null` or `undefined` is recorded honestly
    * as `pricingStatus: 'unpriced'` (INV-L7-05), never disguised as `$0`.
@@ -53,6 +61,8 @@ export interface MeteredDispatchResult {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cacheReadTokens: number;
+  readonly toolCalls: readonly ModelToolCall[];
+  readonly stopReason: 'stop' | 'length' | 'tool_use';
   readonly pricingStatus: PricingStatus;
   readonly costUsd: number | null;
   readonly queueWaitMs: number;
@@ -146,6 +156,8 @@ export class MeteredModelTransport {
         inputTokens: raw.inputTokens,
         outputTokens: raw.outputTokens,
         cacheReadTokens: raw.cacheReadTokens ?? 0,
+        toolCalls: raw.toolCalls ?? [],
+        stopReason: raw.stopReason ?? ((raw.toolCalls?.length ?? 0) > 0 ? 'tool_use' : 'stop'),
         pricingStatus,
         costUsd,
         queueWaitMs,
@@ -166,6 +178,13 @@ export class MeteredModelTransport {
         pricingStatus: 'unpriced',
         costUsd: null,
       });
+      if (timedOut) {
+        throw new YiDotError(
+          'PROVIDER_TIMEOUT',
+          `Model transport timeout after ${timeoutMs}ms`,
+          504,
+        );
+      }
       throw error;
     } finally {
       clearTimeout(timer);

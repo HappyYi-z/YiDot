@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { ErrorCodeSchema } from './errors.js';
 import { RuntimeEventSchema, RuntimeResultSchema } from './events.js';
 import { RunIdSchema, SessionIdSchema, TurnIdSchema } from './ids.js';
+import { ToolDefinitionSchema } from './model-tools.js';
 
 export const RUNNER_FRAME_PREFIX = 'YIDOT_FRAME_V1:' as const;
 export const MAX_RUNNER_FRAME_BYTES = 4 * 1024 * 1024;
@@ -31,7 +32,10 @@ export const RunInputEnvelopeSchema = z
     autoCompactEnabled: z.boolean(),
     allowTools: z.boolean(),
     toolNames: z.array(z.string().min(1).max(128)),
+    tools: z.array(ToolDefinitionSchema).optional(),
     maxTurns: z.number().int().positive().max(100).default(16),
+    maxRunMs: z.number().int().positive().max(600_000).optional(),
+    brokerTimeoutMs: z.number().int().positive().max(120_000).optional(),
     compactThresholdTokens: z.number().int().positive().optional(),
   })
   .strict();

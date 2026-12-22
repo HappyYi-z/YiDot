@@ -21,8 +21,10 @@ import {
   YiDotError,
   type DotId,
   type PersistedMessage,
+  type RuntimeEvent,
   type SessionId,
   type Sha256Hex,
+  type StreamEvent,
   type TurnId,
   type UserId,
   type UtcIsoTimestamp,
@@ -156,34 +158,105 @@ export function commitCodingTurnAtomically(input: {
   }, 'immediate');
 }
 
+/** Maps runner/durable RuntimeEvent into client-facing WS StreamEvent. */
+export function mapRuntimeEventToStreamEvent(
+  sessionId: SessionId,
+  turnId: TurnId,
+  event: RuntimeEvent,
+): StreamEvent | null {
+  switch (event.type) {
+    case 'text_delta':
+      return { scope: 'main', displayLevel: 'primary', sessionId, turnId, eventType: 'text_delta', text: event.delta };
+    case 'thinking_delta':
+      return { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'thinking_delta', text: event.delta };
+    case 'tool_start':
+      return { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'tool_use_start', toolName: event.toolName, toolCallId: event.toolCallId };
+    case 'tool_end':
+      return { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'tool_use_end', toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError };
+    case 'usage':
+      return { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'usage', usage: event.usage };
+    case 'status':
+      return { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'status', statusText: event.statusText };
+    case 'tool_update':
+    case 'compaction_start':
+    case 'compaction_end':
+    case 'subtask':
+    case 'model_observation':
+    case 'result':
+    case 'error':
+      return null;
+  }
+}
+
 /**
- * Persists a durable turn's user message exactly once, keyed deterministically by receiptId (P0-2, P1-8).
- * Never writes placeholder/fake assistant messages.
+ * Single atomic commit boundary for completed durable turns (Slice 6 P0-3):
+ * Inserts user + assistant messages keyed deterministically by receiptId, updates
+ * input_receipts -> 'completed' with answer_message_id, and advances committed cursor.
  */
-export function persistDurableUserMessageOnce(input: {
+export function commitDurableTurnAtomically(input: {
   readonly db: DatabaseContext;
   readonly sessionId: SessionId;
   readonly receiptId: string;
   readonly senderId: UserId;
-  readonly content: string;
-  readonly createdAt: UtcIsoTimestamp;
+  readonly userContent: string;
+  readonly dotId: DotId;
+  readonly dotDisplayName: string;
+  readonly replyText: string;
+  readonly userCreatedAt: UtcIsoTimestamp;
+  readonly dotCreatedAt: UtcIsoTimestamp;
 }): MessageCursor {
-  const messageId = `msg_in_${input.receiptId}`;
-  const cursor: MessageCursor = { timestamp: input.createdAt, messageId };
+  const userMsgId = `msg_in_${input.receiptId}`;
+  const dotMsgId = `msg_out_${input.receiptId}`;
+  const cursor: MessageCursor = { timestamp: input.dotCreatedAt, messageId: dotMsgId };
   input.db.transaction(() => {
-    const info = input.db
+    input.db
       .prepareCached(
         `INSERT OR IGNORE INTO messages(id, scope_kind, scope_id, sender_kind, sender_id, sender_name, content, created_at)
          VALUES (?, 'session', ?, 'user', ?, ?, ?, ?)`,
       )
-      .run(messageId, input.sessionId, input.senderId, input.senderId, input.content, input.createdAt);
-    if (Number(info.changes) === 1) {
-      input.db
-        .prepareCached(`UPDATE sessions SET committed_cursor_json = ?, updated_at = ? WHERE id = ?`)
-        .run(JSON.stringify(cursor), input.createdAt, input.sessionId);
-    }
+      .run(userMsgId, input.sessionId, input.senderId, input.senderId, input.userContent, input.userCreatedAt);
+    input.db
+      .prepareCached(
+        `INSERT OR IGNORE INTO messages(id, scope_kind, scope_id, sender_kind, sender_id, sender_name, content, created_at)
+         VALUES (?, 'session', ?, 'dot', ?, ?, ?, ?)`,
+      )
+      .run(dotMsgId, input.sessionId, input.dotId, input.dotDisplayName, input.replyText, input.dotCreatedAt);
+    input.db
+      .prepareCached(
+        `UPDATE input_receipts SET state = 'completed', answer_message_id = ?, failure_json = NULL, completed_at = ?
+         WHERE id = ? AND session_id = ?`,
+      )
+      .run(dotMsgId, input.dotCreatedAt, input.receiptId, input.sessionId);
+    input.db
+      .prepareCached(`UPDATE sessions SET committed_cursor_json = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(cursor), input.dotCreatedAt, input.sessionId);
   }, 'immediate');
   return cursor;
+}
+
+export function markDurableReceiptFailed(input: {
+  readonly db: DatabaseContext;
+  readonly sessionId: SessionId;
+  readonly receiptId: string;
+  readonly code: string;
+  readonly message: string;
+  readonly settledAt: UtcIsoTimestamp;
+}): void {
+  input.db.transaction(() => {
+    input.db
+      .prepareCached(
+        `UPDATE input_receipts SET state = 'failed', failure_json = ?, completed_at = ?
+         WHERE id = ? AND session_id = ? AND state != 'completed'`,
+      )
+      .run(JSON.stringify({ code: input.code, message: input.message }), input.settledAt, input.receiptId, input.sessionId);
+  }, 'immediate');
+}
+
+export function readPersistedMessageContent(db: DatabaseContext, messageId: string | null): string {
+  if (messageId === null) return '';
+  const raw: unknown = db.prepareCached(`SELECT content FROM messages WHERE id = ?`).get(messageId);
+  if (raw === undefined) return '';
+  return z.object({ content: z.string() }).parse(raw).content;
 }
 
 /** Returns the latest N messages ordered chronologically ascending (P1-6). */

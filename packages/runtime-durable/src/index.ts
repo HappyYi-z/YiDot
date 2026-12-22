@@ -1,6 +1,8 @@
 import { createModels } from '@earendil-works/pi-ai/models';
-import { createRegistry } from '@earendil-works/pi-durable';
+import { createRegistry, defineExtension } from '@earendil-works/pi-durable';
 import type { DatabaseContext } from '@yidot/core';
+import type { SessionId } from '@yidot/protocol';
+import { createDurableModels, type DurableModelDelegate } from './durable-model-adapter.js';
 import { watchConversationRuntimeEvents } from './event-projector.js';
 import { InputLedgerStore } from './input-ledger.js';
 import { DurableOwnershipRegistry } from './ownership.js';
@@ -8,6 +10,8 @@ import { QueueControlEngine } from './queue-control.js';
 import { DurableReconciler } from './reconciler.js';
 import type { ActivatedSessionHooks, ReconcileHook } from './session-handles.js';
 import { DurableSessionManager } from './session-pool.js';
+import type { DurableHostToolSpec } from './types.js';
+import { defineZodTool } from './zod-tool-bridge.js';
 
 export { DurableOwnershipRegistry } from './ownership.js';
 export {
@@ -44,6 +48,14 @@ export {
   type ApprovedToolEffectResult,
   type ZodToolSpec,
 } from './zod-tool-bridge.js';
+export {
+  DURABLE_PROVIDER_ID,
+  createDurableModels,
+  decodeDurableModelId,
+  encodeDurableModelId,
+  type DurableModelDelegate,
+  type DurableModelInvokeInput,
+} from './durable-model-adapter.js';
 export {
   DEFAULT_MODEL_TRANSPORT_TIMEOUT_MS,
   MeteredModelTransport,
@@ -84,10 +96,13 @@ export {
   type ActivatedDurableSession,
   type ApprovalDispatchPort,
   type BlockedDurableSession,
+  type DurableAgentConfig,
   type DurableBlockReason,
+  type DurableHostToolSpec,
   type DurableInputSubmission,
   type DurableOwnershipLease,
   type DurableSessionSnapshot,
+  type DurableSubmissionSettlement,
   type DurableVerificationContext,
   type GoalEvidence,
   type GoalRecord,
@@ -146,6 +161,8 @@ export interface DefaultDurableManagerOptions {
   readonly storageDir: string;
   readonly maxWarmSessions?: number;
   readonly idleCloseMs?: number;
+  readonly modelDelegate?: DurableModelDelegate;
+  readonly toolSpecsFactory?: (sessionId: SessionId) => readonly DurableHostToolSpec[];
 }
 
 /**
@@ -157,12 +174,49 @@ export function createDefaultDurableSessionManager(
 ): DurableSessionManager {
   const ownership = new DurableOwnershipRegistry(options.mainDb);
   const hooks = createDefaultDurableHooks();
+  const models =
+    options.modelDelegate !== undefined
+      ? createDurableModels(options.modelDelegate)
+      : createModels();
+  const registryFactory =
+    options.toolSpecsFactory !== undefined
+      ? (sessionId: SessionId) => {
+          const specs = options.toolSpecsFactory?.(sessionId) ?? [];
+          const reg = createRegistry();
+          if (specs.length > 0) {
+            const tools = specs.map((spec) =>
+              defineZodTool({
+                name: spec.name,
+                description: spec.description,
+                parameters: spec.parameters,
+                ...(spec.replay !== undefined ? { replay: spec.replay } : {}),
+                execute: async (args, _api, context) => {
+                  const signal = context.abortSignal ?? new AbortController().signal;
+                  const result = await spec.execute(args, { sessionId, signal });
+                  return {
+                    isError: result.isError,
+                    output: [{ type: 'text', text: result.output }],
+                  };
+                },
+              }),
+            );
+            reg.install(defineExtension({ name: 'yidot-host-tools', tools }));
+          }
+          return reg;
+        }
+      : undefined;
   return new DurableSessionManager({
     mainDb: options.mainDb,
     storageDir: options.storageDir,
     ownership,
-    models: createModels(),
+    models,
     registry: createRegistry(),
+    ...(registryFactory !== undefined ? { registryFactory } : {}),
+    settings: {
+      retry: { enabled: false },
+      compaction: { enabled: false },
+      progress: { partialIntervalMs: 10, outputIntervalMs: 10 },
+    },
     reconcileHook: hooks.reconciler,
     activatedHooks: hooks.activated,
     ...(options.maxWarmSessions !== undefined ? { maxWarmSessions: options.maxWarmSessions } : {}),

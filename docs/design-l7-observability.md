@@ -398,3 +398,10 @@ stateDiagram-v2
 
 - **状态更新**：L7 `packages/core/src/observability` 与 Schema v3 迁移 `packages/core/src/db/migrations/0003-audit-append-only.ts` 已在 Slice 1 落地并通过 `npm run check`。
 - **关键工程变更**：`StructuredLogger` 改为零依赖原生 Node 24 JSON-Lines `Writable` 流实现（替代原草案中的 `pino`），递归脱敏 `apiKey`/`password`/`cookie`/`authorization`/`token`/`secret`/`prompt`/`content` 等敏感键；零外部 npm 新增依赖。
+
+---
+
+## 九、Slice 6 实施同步记录（多轮计量与执行日志）
+
+- **按单次模型调用独立计量**：`createDurableModelDelegate`（[durable-bridge.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/durable-bridge.ts)）为工具循环内的每次模型请求生成独立 `runId`（`drun_<uuid>`），防止 `UsageStore.recordRunUsage` 按相同 `runId` 幂等合并时覆盖前轮 Token。
+- **结构化执行日志**：[provider-client.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/providers/provider-client.ts)、[tool-broker.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/tool-broker.ts)、[turn-orchestrator.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/turn-orchestrator.ts) 注入 `StructuredLogger`，记录 `sessionId`/`turnId`/`requestId`/`runId`/`toolName`/`status`/`durationMs`/`inputTokens`/`outputTokens`，不记录 API Key、原始 `Authorization` 或完整提示词内容。

@@ -1,7 +1,7 @@
 import {
   ApprovalLedger, AuditSink, CORE_MIGRATIONS, DatabaseContext, DotRegistry, MemoryService,
   MountConfinementPolicy, OtlpTraceExporter, OwnerProfileService, RunContextSnapshotStore,
-  SecretsVault, SecurityKernel, UsageStore, type AuthPrincipal,
+  SecretsVault, SecurityKernel, StructuredLogger, UsageStore, type AuthPrincipal,
 } from '@yidot/core';
 import {
   EngineKindSchema, PermissionSchema, SessionIdSchema, UserRoleSchema, UserStatusSchema,
@@ -9,6 +9,7 @@ import {
   type StreamEvent, type UserId,
 } from '@yidot/protocol';
 import crypto from 'node:crypto';
+import { Writable } from 'node:stream';
 import {
   GoalEngine, GoalStore, HandoffService, MeteredModelTransport,
   createDefaultDurableSessionManager,
@@ -17,10 +18,11 @@ import { z } from 'zod';
 import { ChannelRouter } from './channels/channel-router.js';
 import { HttpWsGateway } from './http/gateway.js';
 import { CodingProcessLauncher } from './orchestration/coding-launcher.js';
-import { DurableTurnBridge } from './orchestration/durable-bridge.js';
+import { DurableTurnBridge, createDurableModelDelegate } from './orchestration/durable-bridge.js';
 import { HostModelProxy } from './orchestration/host-model-proxy.js';
 import { Scheduler } from './orchestration/scheduler.js';
 import { SessionQueue } from './orchestration/session-queue.js';
+import { HostToolBroker } from './orchestration/tool-broker.js';
 import { TurnOrchestrator } from './orchestration/turn-orchestrator.js';
 import { ProviderRegistry } from './providers/provider-client.js';
 import { RoomService } from './rooms/room-service.js';
@@ -119,22 +121,37 @@ export function createAppContext(config: ServerConfig): AppContext {
   const snapshots = new RunContextSnapshotStore();
 
   // L5: Goals, Handoffs, MeteredModelTransport, real DurableSessionManager
+  const logger = config.logger ?? new StructuredLogger({
+    level: 'info',
+    destination: new Writable({ write(_chunk, _enc, cb) { cb(); } }),
+  });
+  const providers = new ProviderRegistry({
+    db,
+    vault,
+    allowInsecureLoopback: config.allowInsecureLoopbackProviders ?? false,
+    logger,
+    now,
+  });
+  const toolBroker = new HostToolBroker({ db, security, memory, logger });
   const goals = new GoalEngine(new GoalStore(db));
   const handoffs = new HandoffService(db, now);
   const transport = new MeteredModelTransport({ now: () => Date.now() });
   const durableManager = createDefaultDurableSessionManager({
     mainDb: db,
     storageDir: config.durableStorageDir,
+    toolSpecsFactory: (sessionId) => toolBroker.createDurableToolSpecs(sessionId),
+    modelDelegate: createDurableModelDelegate({
+      db,
+      security,
+      transport,
+      providers,
+      usage,
+      loadOwnerPrincipal: (userId) => loadInternalPrincipal(db, userId, 'tool_ipc'),
+    }),
   });
   const durableBridge = new DurableTurnBridge(durableManager);
 
-  // L1: Providers, Queue, Proxy, Launcher, Orchestrator, Scheduler, Channels, Rooms, Gateway
-  const providers = new ProviderRegistry({
-    db,
-    vault,
-    allowInsecureLoopback: config.allowInsecureLoopbackProviders ?? false,
-    now,
-  });
+  // L1: Queue, Proxy, Launcher, Orchestrator, Scheduler, Channels, Rooms, Gateway
   const queue = new SessionQueue({ maxConcurrentContainers: config.maxConcurrentContainers });
   const modelProxy = new HostModelProxy({
     transport,
@@ -147,6 +164,8 @@ export function createAppContext(config: ServerConfig): AppContext {
   let getLatestSeqFn: (sessionId: string) => number = () => 0;
   const orchestrator = new TurnOrchestrator({
     db, security, dots, memory, snapshots, usage, audit, queue, modelProxy, codingLauncher,
+    toolBroker,
+    logger,
     approvals,
     mountPolicy,
     getDefaultProviderId: () => providers.getDefaultProviderId(),
@@ -166,7 +185,7 @@ export function createAppContext(config: ServerConfig): AppContext {
     onStreamEvent: (ownerUserId, event) => {
       broadcastFn(ownerUserId, event);
     },
-    durableSubmit: (input) => durableBridge.submit(input),
+    durableExecute: (input) => durableBridge.executeTurn(input),
     now,
   });
 

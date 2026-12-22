@@ -1,39 +1,13 @@
 import { z } from 'zod';
 import {
-  ApprovalIdSchema,
-  DotIdSchema,
-  DurableTaskTokenSchema,
-  FenceEpochSchema,
-  GoalIdSchema,
-  GrantIdSchema,
-  HandoffIdSchema,
-  InputIdSchema,
-  QueueControlIdSchema,
-  QueueDigestSchema,
-  RequestIdSchema,
-  SessionIdSchema,
-  SessionRuntimeStateSchema,
-  Sha256HexSchema,
-  UserIdSchema,
+  ApprovalIdSchema, DotIdSchema, DurableTaskTokenSchema, FenceEpochSchema, GoalIdSchema,
+  GrantIdSchema, HandoffIdSchema, InputIdSchema, QueueControlIdSchema, QueueDigestSchema,
+  RequestIdSchema, SessionIdSchema, SessionRuntimeStateSchema, Sha256HexSchema, UserIdSchema,
   WorkspaceIdSchema,
-  type ApprovalDispatchPort,
-  type DotId,
-  type DurableTaskToken,
-  type FenceEpoch,
-  type GoalId,
-  type GrantId,
-  type HandoffId,
-  type InputId,
-  type QueueControlId,
-  type QueueDigest,
-  type RequestId,
-  type RuntimeEvent,
-  type SchedulerLeaseToken,
-  type SessionId,
-  type SessionRuntimeState,
-  type Sha256Hex,
-  type UserId,
-  type WorkspaceId,
+  type ApprovalDispatchPort, type DotId, type DurableTaskToken, type FenceEpoch, type GoalId,
+  type GrantId, type HandoffId, type InputId, type ProviderId, type QueueControlId, type QueueDigest,
+  type RequestId, type RuntimeEvent, type SchedulerLeaseToken, type SessionId, type SessionRuntimeState,
+  type Sha256Hex, type UserId, type WorkspaceId,
 } from '@yidot/protocol';
 
 export const OWNERSHIP_CAPABILITY: unique symbol = Symbol('YiDotDurableOwnership');
@@ -344,12 +318,37 @@ export interface UnverifiedDurableSession {
   close(): Promise<void>;
 }
 
+export interface DurableHostToolSpec {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: z.ZodType;
+  readonly replay?: 'safe' | 'unsafe';
+  execute(
+    args: unknown,
+    context: { readonly sessionId: SessionId; readonly signal: AbortSignal },
+  ): Promise<{ readonly output: string; readonly isError: boolean }>;
+}
+
+export interface DurableAgentConfig {
+  readonly providerId: ProviderId;
+  readonly modelId: string;
+  readonly instructions: string;
+}
+
+export type DurableSubmissionSettlement =
+  | { readonly status: 'completed'; readonly answerEntryId: string; readonly replyText: string }
+  | { readonly status: 'aborted'; readonly reason: string; readonly detail: string }
+  | { readonly status: 'failed'; readonly reason: string; readonly detail: string };
+
 export interface ActivatedDurableSession {
   readonly phase: 'activated';
   readonly sessionId: SessionId;
   readonly fenceEpoch: FenceEpoch;
   inspect(): Promise<DurableSessionSnapshot>;
+  configureAgent(config: DurableAgentConfig): Promise<void>;
   submitInput(input: DurableInputSubmission): Promise<InputAdmissionResult>;
+  awaitSubmission(submissionId: number): Promise<DurableSubmissionSettlement>;
+  readSubmissionAnswer(submissionId: number): Promise<DurableSubmissionSettlement>;
   applyQueueControl(cmd: QueueControlRequest): Promise<QueueControlReceipt>;
   abortTask(taskId: DurableTaskToken): Promise<'marked' | 'terminal' | 'not_found'>;
   abortConversation(options?: { readonly includeBackground?: boolean }): Promise<void>;

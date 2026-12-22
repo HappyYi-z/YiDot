@@ -29,6 +29,7 @@ import { SingleTurnGateway } from '../src/http/single-turn-gateway.js';
 import { CodingProcessLauncher } from '../src/orchestration/coding-launcher.js';
 import { HostModelProxy } from '../src/orchestration/host-model-proxy.js';
 import { SessionQueue } from '../src/orchestration/session-queue.js';
+import { HostToolBroker, DEFAULT_ALLOWED_TOOL_NAMES } from '../src/orchestration/tool-broker.js';
 import { TurnOrchestrator } from '../src/orchestration/turn-orchestrator.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -177,6 +178,7 @@ describe('L1 Single-Turn Main Spine E2E (coding subprocess + durable seam + ACL)
 
     const launcher = new CodingProcessLauncher({ cliPath: runnerCliPath });
     const durableCalls: Array<{ sessionId: SessionId; content: string }> = [];
+    const toolBroker = new HostToolBroker({ db, security, memory });
 
     const orchestrator = new TurnOrchestrator({
       db,
@@ -189,10 +191,11 @@ describe('L1 Single-Turn Main Spine E2E (coding subprocess + durable seam + ACL)
       queue,
       modelProxy: proxy,
       codingLauncher: launcher,
+      toolBroker,
       mountPolicy,
-      durableSubmit: async ({ sessionId, content }) => {
+      durableExecute: async ({ sessionId, content }) => {
         durableCalls.push({ sessionId, content });
-        return { receiptId: 'ir_mock_1', state: 'submitted', deduplicated: false };
+        return { kind: 'completed', receiptId: 'ir_mock_1', replyText: 'mock durable ok', answerEntryId: 'ent_1' };
       },
     });
 
@@ -317,20 +320,23 @@ describe('L1 Single-Turn Main Spine E2E (coding subprocess + durable seam + ACL)
         provenance: { sourceType: 'web_user', observedAt: now },
       },
     );
-    const spoofedHits = orchestrator.dispatchBrokerRequest(
-      memberPrincipal,
-      { workspace_id: memberContainerWs },
-      'memory.search',
-      { query: 'top-secret-alpha-token', workspaceId: hostWs },
-    );
-    expect(spoofedHits).toEqual([]);
-    expect(() =>
-      orchestrator.dispatchBrokerRequest(
-        memberPrincipal,
-        { workspace_id: memberContainerWs },
-        'shell.exec',
-        { cmd: 'whoami' },
-      ),
-    ).toThrow(/Unauthorized broker method/i);
+    const spoofedOutcome = toolBroker.executeToolCall({
+      actor: memberPrincipal,
+      sessionId: memberContainerSession,
+      workspaceId: memberContainerWs,
+      allowedToolNames: DEFAULT_ALLOWED_TOOL_NAMES,
+      toolName: 'memory.search',
+      rawArgs: { query: 'top-secret-alpha-token', workspaceId: hostWs },
+    });
+    expect(spoofedOutcome).toEqual({ kind: 'ok', output: [] });
+    const unknownOutcome = toolBroker.executeToolCall({
+      actor: memberPrincipal,
+      sessionId: memberContainerSession,
+      workspaceId: memberContainerWs,
+      allowedToolNames: DEFAULT_ALLOWED_TOOL_NAMES,
+      toolName: 'shell.exec',
+      rawArgs: { cmd: 'whoami' },
+    });
+    expect(unknownOutcome.kind).toBe('unknown_tool');
   });
 });

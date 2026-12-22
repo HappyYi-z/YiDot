@@ -6,7 +6,6 @@ import {
   type Conversation,
   type Harness,
   type Storage,
-  type TaskId,
 } from '@earendil-works/pi-durable';
 import type { DatabaseContext } from '@yidot/core';
 import {
@@ -20,6 +19,12 @@ import {
   type SessionId,
   type SessionRuntimeState,
 } from '@yidot/protocol';
+import { DURABLE_PROVIDER_ID, encodeDurableModelId } from './durable-model-adapter.js';
+import {
+  awaitDurableSubmission,
+  readDurableSubmissionAnswer,
+  resolveNativeTaskId,
+} from './durable-submission.js';
 import {
   persistSessionBlocked,
   runPreActivationGate,
@@ -247,6 +252,20 @@ function createActivatedSession(
       return readSnapshot(mainDb, harness, lease.sessionId, lease.fenceEpoch);
     },
 
+    async configureAgent(config): Promise<void> {
+      assertActive();
+      await conversation.configure(
+        {
+          model: {
+            provider: DURABLE_PROVIDER_ID,
+            modelId: encodeDurableModelId(lease.sessionId, config.providerId, config.modelId),
+          },
+          instructions: config.instructions,
+        },
+        BACKGROUND_CONTEXT,
+      );
+    },
+
     async submitInput(submission: DurableInputSubmission): Promise<InputAdmissionResult> {
       assertActive();
       if (activatedHooks === undefined) {
@@ -260,6 +279,16 @@ function createActivatedSession(
         fenceEpoch: lease.fenceEpoch,
         submission,
       });
+    },
+
+    async awaitSubmission(submissionId: number) {
+      assertActive();
+      return awaitDurableSubmission(harness, ctx.storage, submissionId);
+    },
+
+    async readSubmissionAnswer(submissionId: number) {
+      assertActive();
+      return readDurableSubmissionAnswer(harness, ctx.storage, submissionId);
     },
 
     async applyQueueControl(request: QueueControlRequest): Promise<QueueControlReceipt> {
@@ -308,19 +337,6 @@ function createActivatedSession(
       await ctx.onClose();
     },
   };
-}
-
-async function resolveNativeTaskId(
-  harness: Harness,
-  token: DurableTaskToken,
-): Promise<TaskId | undefined> {
-  const inspection = await harness.inspect(BACKGROUND_CONTEXT);
-  for (const item of inspection.tasks) {
-    if (Number(item.record.id) === Number(token)) {
-      return item.record.id;
-    }
-  }
-  return undefined;
 }
 
 export function createStopOnlySession(ctx: {

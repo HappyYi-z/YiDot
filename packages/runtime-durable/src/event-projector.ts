@@ -6,6 +6,24 @@ import {
   type Harness,
 } from '@earendil-works/pi-durable';
 import type { RuntimeEvent, SessionId } from '@yidot/protocol';
+import { z } from 'zod';
+
+const ToolResultModelMsgSchema = z.object({
+  role: z.literal('toolResult'),
+  isError: z.boolean(),
+});
+
+const AssistantModelMsgSchema = z.object({
+  role: z.literal('assistant'),
+  content: z.array(z.object({ type: z.string(), text: z.string().optional() })).default([]),
+  usage: z
+    .object({
+      input: z.number().int().nonnegative().default(0),
+      output: z.number().int().nonnegative().default(0),
+      cacheRead: z.number().int().nonnegative().default(0),
+    })
+    .optional(),
+});
 
 export type DurableProjectionInput =
   | { readonly type: 'text_delta'; readonly delta: string }
@@ -141,7 +159,14 @@ export function projectPiAgentEventToRuntimeEvents(
       ];
     }
     case 'tool_execution_end': {
-      const isError = event.result !== undefined ? event.result.isError : event.entry === undefined;
+      const entryMsg = event.entry?.model?.[0];
+      const parsedEntry = ToolResultModelMsgSchema.safeParse(entryMsg);
+      const isError =
+        event.result !== undefined
+          ? event.result.isError
+          : parsedEntry.success
+            ? parsedEntry.data.isError
+            : event.entry === undefined;
       return [
         {
           type: 'tool_end',
@@ -193,6 +218,7 @@ export function watchConversationRuntimeEvents(input: {
 }): () => void {
   let stopped = false;
   let stopStream: (() => Promise<unknown>) | undefined;
+  let streamedTextLen = 0;
 
   void watchEvents(input.harness, input.conversation.id, BACKGROUND_CONTEXT)
     .then((stream) => {
@@ -203,6 +229,40 @@ export function watchConversationRuntimeEvents(input: {
       stream.start((events) => {
         if (stopped) return Promise.resolve();
         for (const evt of events) {
+          if (evt.type === 'message_start') {
+            streamedTextLen = 0;
+          } else if (evt.type === 'message_update') {
+            for (const change of evt.changes) {
+              if (change.type === 'text_delta') streamedTextLen += change.delta.length;
+            }
+          } else if (evt.type === 'message_end') {
+            const parsedMsg = AssistantModelMsgSchema.safeParse(evt.entry.model?.[0]);
+            if (parsedMsg.success) {
+              const fullText = parsedMsg.data.content
+                .filter((b) => b.type === 'text' && typeof b.text === 'string')
+                .map((b) => b.text ?? '')
+                .join('');
+              if (fullText.length > streamedTextLen) {
+                input.listener({
+                  type: 'text_delta',
+                  sessionId: input.sessionId,
+                  delta: fullText.slice(streamedTextLen),
+                });
+              }
+              streamedTextLen = 0;
+              if (parsedMsg.data.usage !== undefined) {
+                input.listener({
+                  type: 'usage',
+                  sessionId: input.sessionId,
+                  usage: {
+                    inputTokens: parsedMsg.data.usage.input,
+                    outputTokens: parsedMsg.data.usage.output,
+                    cacheReadInputTokens: parsedMsg.data.usage.cacheRead,
+                  },
+                });
+              }
+            }
+          }
           for (const projected of projectPiAgentEventToRuntimeEvents(input.sessionId, evt)) {
             input.listener(projected);
           }

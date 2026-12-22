@@ -32,6 +32,7 @@ export interface DurableSessionManagerOptions<Tool extends ToolRegistration = To
   readonly ownership: DurableOwnershipRegistry;
   readonly models: Models;
   readonly registry: RegistryReader<Tool>;
+  readonly registryFactory?: (sessionId: SessionId) => RegistryReader<Tool>;
   readonly settings?: HarnessOptions<Tool>['settings'];
   readonly maxWarmSessions?: number;
   readonly idleCloseMs?: number;
@@ -57,6 +58,7 @@ export class DurableSessionManager<Tool extends ToolRegistration = ToolRegistrat
   private readonly ownership: DurableOwnershipRegistry;
   private readonly models: Models;
   private readonly registry: RegistryReader<Tool>;
+  private readonly registryFactory: ((sessionId: SessionId) => RegistryReader<Tool>) | undefined;
   private readonly settings: HarnessOptions<Tool>['settings'];
   private readonly maxWarmSessions: number;
   private readonly idleCloseMs: number;
@@ -71,6 +73,7 @@ export class DurableSessionManager<Tool extends ToolRegistration = ToolRegistrat
     this.ownership = options.ownership;
     this.models = options.models;
     this.registry = options.registry;
+    this.registryFactory = options.registryFactory;
     this.settings = options.settings;
     this.maxWarmSessions = Math.max(1, options.maxWarmSessions ?? DEFAULT_MAX_WARM_SESSIONS);
     this.idleCloseMs = Math.max(1_000, options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS);
@@ -102,7 +105,7 @@ export class DurableSessionManager<Tool extends ToolRegistration = ToolRegistrat
         storage = await openNodeSqliteStorage(lease.canonicalDatabasePath);
         const harnessOptions: HarnessOptions<Tool> = {
           models: this.models,
-          registry: this.registry,
+          registry: this.registryFactory !== undefined ? this.registryFactory(sessionId) : this.registry,
           ...(this.settings !== undefined ? { settings: this.settings } : {}),
         };
         harness = await Harness.open(storage, harnessOptions, BACKGROUND_CONTEXT);

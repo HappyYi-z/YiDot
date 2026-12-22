@@ -29,6 +29,12 @@ export const ErrorCodeSchema = z.enum([
   'MOUNT_POLICY_DENIED',
   'SCHEMA_DOWNGRADE_REFUSED',
   'SCHEMA_BACKUP_FAILED',
+  'PROVIDER_ERROR',
+  'PROVIDER_TIMEOUT',
+  'TURN_ABORTED',
+  'TOOL_NOT_ALLOWED',
+  'TOOL_EXECUTION_FAILED',
+  'MAX_STEPS_EXCEEDED',
   'INTERNAL_ERROR',
 ]);
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;

@@ -117,6 +117,12 @@ function humanizeError(status: number, code: string): string {
     case 'REVISION_CONFLICT': return 'This item was updated elsewhere. Your draft has been kept.';
     case 'IDEMPOTENCY_CONFLICT': return 'This request ID was already used for different content.';
     case 'QUEUE_DIGEST_MISMATCH': return 'Pending queue changed. Refresh before retrying.';
+    case 'PROVIDER_ERROR': return 'The model provider returned an error. Please try again.';
+    case 'PROVIDER_TIMEOUT': return 'The model provider timed out. Please try again.';
+    case 'TURN_ABORTED': return 'This request was stopped before completion.';
+    case 'TOOL_NOT_ALLOWED': return 'The requested tool is not permitted for this session.';
+    case 'TOOL_EXECUTION_FAILED': return 'A tool failed while executing this request.';
+    case 'MAX_STEPS_EXCEEDED': return 'Reached the maximum number of tool steps before finishing.';
     case 'VALIDATION_FAILED': return 'Please check the input fields and try again.';
     case 'PROTOCOL_MISMATCH': return 'Received an unexpected response from the server.';
     default: return status >= 500 ? 'The server encountered an error. Please try again.' : 'Request could not be completed.';

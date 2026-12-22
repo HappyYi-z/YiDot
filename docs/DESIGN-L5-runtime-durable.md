@@ -85,3 +85,11 @@
 - **诚实 `pending` 提交契约（P1-8）**：[durable-bridge.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/durable-bridge.ts) 与 `SingleTurnResponseSchema` 新增 `status: 'pending'` 与空 `replyText: ''`，严禁把 `"durable accepted (...)"` 或 `"durable replayed (...)"` 伪装为 `dot` 助手消息落库；仅先完成 L5 `durableSubmit` 接纳（冲突 `409 INPUT_CONFLICT` 零消息污染），再幂等持久化唯一 `user` 消息。
 - **合法配置变更指纹同步**：`syncWorkspaceFingerprints` / `syncDotFingerprints` 在合法 `PATCH` 后更新受影响会话 `config_fingerprint` 并驱逐 L5 暖句柄，避免将合法配置变更误判为 `CONFIG_FINGERPRINT_DRIFT` 永久 `blocked`。
 - **Goal 关联会话归属校验**（[goal-store.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/goal-store.ts)）：创建 Goal 时在同一事务内校验可选 `sessionId` 存在、属于 `ownerUserId` 且匹配 `workspaceId`。
+
+---
+
+## 十、Slice 6 实施同步记录（真实 Harness 模型桥接、事件投影与结算）
+
+- **动态模型适配器**（[durable-model-adapter.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/durable-model-adapter.ts)）：通过 `encodeDurableModelId`/`decodeDurableModelId` 与 `createDurableModels(delegate)` 接入 `@earendil-works/pi-durable` `Harness`，使冷重启会话直接恢复 `AgentDoc.model`；将 `TranscriptContext` 无损转换为 `DurableModelInvokeInput`（含 `tools` 与多轮 `exchanges`），内部禁用 SDK 重试（`retry.enabled = false`）。
+- **工具工厂与提交结算**（[durable-submission.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/durable-submission.ts)、[session-handles.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/session-handles.ts)、[session-pool.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/session-pool.ts)）：`createDefaultDurableSessionManager` 支持 `modelDelegate` 与按会话隔离的 `toolSpecsFactory`（经 `defineZodTool` 注册，零 `typebox`/`ajv` 导入）；`ActivatedDurableSession` 新增 `configureAgent`、`awaitSubmission`、`readSubmissionAnswer`，返回穷尽 `DurableSubmissionSettlement`（`completed | aborted | failed`）。
+- **事件投影修复与降级说明**（[event-projector.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/event-projector.ts)）：`tool_execution_end` 通过解析 `entry.model[0].isError` 准确透传工具错误状态；因当前 Provider 客户端未启用 SSE 分块流，在 `message_end` 补发未流式输出的文本后缀与 `usage` 事件，保证事件流与最终落库文本一致。

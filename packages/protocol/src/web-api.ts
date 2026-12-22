@@ -185,7 +185,7 @@ export type SessionSnapshotResponse = z.infer<typeof SessionSnapshotResponseSche
 
 export const SingleTurnResponseSchema = z.object({
   engineKind: EngineKindSchema,
-  status: z.enum(['completed', 'pending']).default('completed'),
+  status: z.enum(['completed', 'failed', 'aborted', 'pending']).default('completed'),
   sessionId: SessionIdSchema,
   workspaceId: WorkspaceIdSchema,
   turnId: TurnIdSchema,

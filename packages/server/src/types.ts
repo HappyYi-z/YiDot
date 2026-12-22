@@ -1,3 +1,4 @@
+import type { StructuredLogger } from '@yidot/core';
 import { z } from 'zod';
 import {
   SessionIdSchema,
@@ -80,7 +81,7 @@ export type SingleTurnRequest = z.infer<typeof SingleTurnRequestSchema>;
 
 export interface SingleTurnResult {
   readonly engineKind: EngineKind;
-  readonly status: 'completed' | 'pending';
+  readonly status: 'completed' | 'failed' | 'aborted' | 'pending';
   readonly sessionId: SessionId;
   readonly workspaceId: WorkspaceId;
   readonly turnId: TurnId;
@@ -155,4 +156,5 @@ export interface ServerConfig {
   readonly otlpAuthHeader?: string;
   readonly allowInsecureLoopbackProviders?: boolean;
   readonly staticWebDir?: string;
+  readonly logger?: StructuredLogger;
 }

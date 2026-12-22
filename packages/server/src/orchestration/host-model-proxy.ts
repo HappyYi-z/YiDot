@@ -2,10 +2,16 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import type { SecurityKernel } from '@yidot/core';
 import {
+  ModelPriorMessageSchema,
+  ModelToolExchangeSchema,
+  ToolDefinitionSchema,
   YiDotError,
+  type ModelPriorMessage,
+  type ModelToolExchange,
   type ProviderId,
   type RunId,
   type SessionId,
+  type ToolDefinition,
   type UserId,
 } from '@yidot/protocol';
 import type { MeteredModelTransport, ProviderInvokeResult } from '@yidot/runtime-durable';
@@ -18,6 +24,9 @@ const ProxyRequestSchema = z.object({
   prompt: z.string(),
   systemPrompt: z.string().optional(),
   toolNames: z.array(z.string()).optional(),
+  tools: z.array(ToolDefinitionSchema).default([]),
+  exchanges: z.array(ModelToolExchangeSchema).default([]),
+  priorMessages: z.array(ModelPriorMessageSchema).default([]),
   toolResults: z.array(z.unknown()).optional(),
 });
 
@@ -41,6 +50,9 @@ export interface HostModelProxyInvokeInput {
   readonly modelId: string;
   readonly prompt: string;
   readonly systemPrompt: string;
+  readonly tools?: readonly ToolDefinition[];
+  readonly exchanges?: readonly ModelToolExchange[];
+  readonly priorMessages?: readonly ModelPriorMessage[];
   readonly signal: AbortSignal;
 }
 
@@ -213,6 +225,9 @@ export class HostModelProxy {
             modelId: registered.modelId,
             prompt: body.prompt,
             systemPrompt: body.systemPrompt ?? '',
+            tools: body.tools,
+            exchanges: body.exchanges,
+            priorMessages: body.priorMessages,
             signal: opts.signal,
           }),
       });
@@ -221,6 +236,8 @@ export class HostModelProxy {
       res.end(
         JSON.stringify({
           text: result.text,
+          toolCalls: result.toolCalls,
+          stopReason: result.stopReason,
           usage: {
             inputTokens: result.inputTokens,
             outputTokens: result.outputTokens,

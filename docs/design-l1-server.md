@@ -413,3 +413,11 @@ stateDiagram-v2
 - **单一资源解析入口**（[resource-resolver.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/http/resource-resolver.ts)）：统一校验 `dotId`/`sessionId`/`goalId` 的存在性、归属、状态、`workspaceId` 匹配与 `engine_kind`；默认 Dot 注册统一采用 `canonicalJson` 哈希；`PATCH /api/workspaces/:id` 与 `PATCH /api/dots/:id` 同步刷新受影响会话 `config_fingerprint` 并驱逐缓存句柄。
 - **最新窗口、`PromptPlan` 与 `isolated` 调度**：`listSessionMessages` / `RoomService.listMessages` 返回最新 200 / 100 条并恢复时间升序；`compileTurnContext` 纳入 `dot.workflow` 与 `dot.tools`；`Scheduler` 对 `contextMode: 'session'` 强制校验 `sessionId`，对 `contextMode: 'isolated'` 创建 `origin_kind='schedule'` 的独立编码会话执行并在无可用 Provider 或所有者停用时诚实失败。
 - **仍保留的运行时边界校验（不可由类型构造消除）**：外部 HTTP/WS/DB 输入的一次性 Zod 解析、`child.stdin.destroyed && child.stdin.writable`（OS 管道生命周期外部状态）、`settled.finalizationReason` 穷尽分支与 `providerId === null`（用户尚未配置默认模型这一合法运行态）。
+
+---
+
+## 十一、Slice 6 实施同步记录（Provider 工具协议、单一 Broker 与真实 Durable 闭环）
+
+- **Provider 工具编解码与错误语义**（[provider-codec.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/providers/provider-codec.ts)、[provider-client.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/providers/provider-client.ts)、[host-model-proxy.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/host-model-proxy.ts)）：支持 Anthropic `tools`/`tool_use`/`tool_result` 与 OpenAI `tools`/`tool_calls`/`role: 'tool'`；边界一次性 Zod 解析，`choices: []`、非法 JSON、HTTP 非 2xx、中止与超时分别映射为 `PROVIDER_ERROR`/`TURN_ABORTED`/`PROVIDER_TIMEOUT`，严禁空文本成功。当前 Provider 客户端为非 SSE 单响应模式（Durable 侧在 `message_end` 补齐未流式输出的文本后缀与 `usage`）。
+- **单一宿主工具授权边界**（[tool-broker.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/tool-broker.ts)）：`HostToolBroker` 同时服务 `runner-coding` Broker RPC 与 `runtime-durable` 注册工具；模型返回值无法扩大 `allowedToolNames`，每次执行复验 L6 会话权限并记录脱敏日志（`sessionId`/`turnId`/`requestId`/`toolName`/`status`/`durationMs`）。
+- **Durable 真实结算**：[durable-bridge.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/durable-bridge.ts) 与 [turn-orchestrator.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/turn-orchestrator.ts) 接入 `executeTurn` 与 `createDurableModelDelegate`（按单次模型调用生成独立 `runId` 计量，避免多轮 `UsageStore` 覆盖），完成态原子写入 `user`+`dot` 消息、游标与 `input_receipts.answer_message_id`；`failed`/`aborted` 不写助手消息。

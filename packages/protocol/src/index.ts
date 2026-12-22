@@ -5,6 +5,7 @@ export * from './approvals.js';
 export * from './events.js';
 export * from './memory.js';
 export * from './prompt.js';
+export * from './model-tools.js';
 export * from './runner-ipc.js';
 export * from './web-api.js';
 export * from './web-api-work.js';

@@ -368,3 +368,10 @@ stateDiagram-v2
 - **`cli.ts` `process.stdout.write` 重载签名约束**：在严格 `no-console: error` + `consistent-type-assertions: never` 下，必须使用显式双重载函数签名（回调参数 `(err?: Error) => void`，非 `Error | null`）将非协议 `stdout` 写入重定向至 `stderr`，杜绝任何 `as` 断言。
 - **离线模型驱动接缝**：因本机暂无法访问 npm registry 安装 `@earendil-works/pi-coding-agent@0.84.2`，Slice 1 先落地引擎中立的 `CodingModelDriver` 接口与默认 `HttpProxyModelDriver`（仅凭每 Run 一次性 `ephemeralToken` 调用宿主 `HostModelProxy`），并完成真实子进程双工帧 IPC、工具 Broker 回环、`autoCompactEnabled` 开关与 `abort_run` 端到端验证。
 - **`HostModelProxy` 按模式鉴权**：`authorizeDispatch` 必须由 `TurnOrchestrator` 按 Run 注入——`container` 模式校验活体拥有者与 `session` 修改权，`host` 模式叠加 `SecurityKernel.acquireHostExecutionWitness`（防止普通 `member` 在合法 `container` 会话中被错误阻断）。
+
+---
+
+## 九、Slice 6 实施同步记录（有界多步工具循环）
+
+- **状态机循环**（[runtime-adapter.ts](file:///d:/Yi/Desktop/YiDot/packages/runner-coding/src/runtime-adapter.ts)）：以判别联合 `LoopStepState`（`model_turn | execute_tools | settled`）与 `LoopBudget`（`maxTurns` / `maxRunMs` / `brokerTimeoutMs` / `AbortController`）驱动多步工具循环；复用 `@yidot/protocol` 的 `ToolDefinition`/`ModelToolCall`/`ModelToolExchange`/`ModelToolResult` 契约，删除本地重复 Schema。
+- **白名单与失败可观测**：模型请求不在 `envelope.toolNames` 内的工具在调用 Broker 前即被判为 `denied(TOOL_NOT_ALLOWED)` 并发出 `tool_end(isError: true)`；Broker 超时返回 `PROVIDER_TIMEOUT` 结果而非挂死；超 `maxTurns` 以 `finalizationReason: 'truncated'` + `error: 'MAX_STEPS_EXCEEDED'` 终止；`abortRun` 立即取消模型请求与在途 Broker RPC 并以 `'interrupted'` 结算。

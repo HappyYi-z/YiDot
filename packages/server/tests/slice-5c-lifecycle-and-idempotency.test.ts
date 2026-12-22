@@ -318,8 +318,14 @@ describe('Slice 5C P0-2 & P1-8: Idempotency atomicity & zero fake durable assist
     expect(afterConflict.c).toBe(2);
   });
 
-  it('durable turn returns pending with empty replyText, never writes fake assistant text, and stays idempotent on replay/conflict/concurrency', async () => {
-    const { app, baseUrl, cookie, homeWsId } = await setupAdminWithProvider('');
+  it('durable turn executes real model reply, stays idempotent on replay/conflict/concurrency, and rejects missing provider honestly', async () => {
+    let calls = 0;
+    const providerUrl = await startControlledProvider((_req, _body, res) => {
+      calls += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: `durable-ok-${calls}` }], usage: { input_tokens: 7, output_tokens: 3 } }));
+    });
+    const { app, baseUrl, cookie, homeWsId } = await setupAdminWithProvider(providerUrl);
     const sess = await reqJson(`${baseUrl}/api/workspaces/${homeWsId}/sessions`, {
       method: 'POST',
       cookie,
@@ -343,9 +349,11 @@ describe('Slice 5C P0-2 & P1-8: Idempotency atomicity & zero fake durable assist
     expect(d2.status).toBe(200);
     const parsed1 = SingleTurnResponseSchema.parse(d1.json);
     const parsed2 = SingleTurnResponseSchema.parse(d2.json);
-    expect(parsed1.status).toBe('pending');
-    expect(parsed1.replyText).toBe('');
+    expect(parsed1.status).toBe('completed');
+    expect(parsed1.replyText).toBe('durable-ok-1');
+    expect(parsed2.replyText).toBe('durable-ok-1');
     expect(parsed2.receiptId).toBe(parsed1.receiptId);
+    expect(calls).toBe(1);
 
     // Replay again
     const replay = await reqJson(`${baseUrl}/api/sessions/${sessionId}/messages`, {
@@ -354,6 +362,8 @@ describe('Slice 5C P0-2 & P1-8: Idempotency atomicity & zero fake durable assist
       body: { content: 'durable job', requestId: 'dur-honest-1' },
     });
     expect(replay.status).toBe(200);
+    expect(replay.json.replyText).toBe('durable-ok-1');
+    expect(calls).toBe(1);
 
     // Conflict with different content -> 409 INPUT_CONFLICT, ZERO message pollution
     const conflict = await reqJson(`${baseUrl}/api/sessions/${sessionId}/messages`, {
@@ -364,8 +374,25 @@ describe('Slice 5C P0-2 & P1-8: Idempotency atomicity & zero fake durable assist
     expect(conflict.status).toBe(409);
     expect(conflict.json.code).toBe('INPUT_CONFLICT');
 
-    const msgs = app.db.prepareCached(`SELECT sender_kind, content FROM messages WHERE scope_id = ?`).all(sessionId) as Array<{ sender_kind: string; content: string }>;
-    expect(msgs).toEqual([{ sender_kind: 'user', content: 'durable job' }]);
+    const msgs = app.db.prepareCached(`SELECT sender_kind, content FROM messages WHERE scope_id = ? ORDER BY created_at ASC, id ASC`).all(sessionId) as Array<{ sender_kind: string; content: string }>;
+    expect(msgs).toEqual([
+      { sender_kind: 'user', content: 'durable job' },
+      { sender_kind: 'dot', content: 'durable-ok-1' },
+    ]);
+
+    // Missing provider fails honestly with 400 and zero messages
+    const noProv = await setupAdminWithProvider('');
+    const npSess = await reqJson(`${noProv.baseUrl}/api/workspaces/${noProv.homeWsId}/sessions`, {
+      method: 'POST',
+      cookie: noProv.cookie,
+      body: { title: 'No Provider', engineKind: 'durable' },
+    });
+    const npRes = await reqJson(`${noProv.baseUrl}/api/sessions/${String(npSess.json.sessionId)}/messages`, {
+      method: 'POST',
+      cookie: noProv.cookie,
+      body: { content: 'should fail', requestId: 'dur-np-1' },
+    });
+    expect(npRes.status).toBe(400);
   });
 });
 

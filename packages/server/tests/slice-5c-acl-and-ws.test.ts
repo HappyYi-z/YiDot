@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,7 +66,19 @@ async function setupTwoUsers() {
   const started = await app.start({ host: '127.0.0.1', port: 0 });
   const baseUrl = `http://127.0.0.1:${started.port}`;
   const wsUrl = `ws://127.0.0.1:${started.port}/api/ws`;
+  const mockServer = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: 'durable-mock-ok' }], usage: { input_tokens: 4, output_tokens: 2 } }));
+    });
+  });
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const mockAddr = mockServer.address();
+  if (mockAddr === null || typeof mockAddr === 'string') throw new Error('bad mock addr');
+  const mockProviderUrl = `http://127.0.0.1:${mockAddr.port}`;
   cleanupFns.push(async () => {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     await app.shutdown();
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -73,6 +86,12 @@ async function setupTwoUsers() {
   const regAlice = await reqJson(`${baseUrl}/api/auth/register`, {
     method: 'POST',
     body: { username: 'alice', displayName: 'Alice', password: 'password-alice-123' },
+  });
+  const aliceCookie = regAlice.setCookie!;
+  await reqJson(`${baseUrl}/api/admin/providers`, {
+    method: 'POST',
+    cookie: aliceCookie,
+    body: { name: 'acl-mock', apiKind: 'anthropic-messages', baseUrl: mockProviderUrl, defaultModel: 'claude-acl', apiKey: 'sk-acl', isDefault: true },
   });
   const regBob = await reqJson(`${baseUrl}/api/auth/register`, {
     method: 'POST',
@@ -84,7 +103,7 @@ async function setupTwoUsers() {
     durableDir,
     baseUrl,
     wsUrl,
-    aliceCookie: regAlice.setCookie!,
+    aliceCookie,
     aliceUserId: parseUserId((regAlice.json.user as { userId: string }).userId),
     aliceHomeWs: String((regAlice.json.homeWorkspace as { workspaceId: string }).workspaceId),
     aliceDotId: parseDotId((regAlice.json.defaultDot as { dotId: string }).dotId),

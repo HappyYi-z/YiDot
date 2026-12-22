@@ -11,31 +11,38 @@ import {
   type MountConfinementPolicy,
   type RunContextSnapshotStore,
   type SecurityKernel,
+  type StructuredLogger,
   type UsageStore,
 } from '@yidot/core';
 import {
   DotIdSchema, ExecutionModeSchema, InteractionModeSchema,
   SessionIdSchema, UserIdSchema, YiDotError,
   parseRunId, parseTurnId, toUtcIsoTimestamp,
-  type DotId, type DurableQueueView, type ProviderId, type SessionId,
-  type SessionSnapshotResponse, type Sha256Hex, type StreamEvent,
+  type DotId, type DurableQueueView, type ProviderId, type RuntimeEvent, type SessionId,
+  type SessionSnapshotResponse, type Sha256Hex, type StreamEvent, type TurnId,
   type UserId, type UtcIsoTimestamp, type WorkspaceId,
 } from '@yidot/protocol';
 import { z } from 'zod';
 import type { SingleTurnRequest, SingleTurnResult } from '../types.js';
 import type { CodingProcessLauncher } from './coding-launcher.js';
+import type { DurableBridgeSubmitInput, DurableTurnOutcome } from './durable-bridge.js';
+export type { DurableBridgeSubmitInput as DurableSubmitInput };
 import type { HostModelProxy } from './host-model-proxy.js';
 import type { SessionQueue } from './session-queue.js';
+import { DEFAULT_ALLOWED_TOOL_NAMES, HostToolBroker } from './tool-broker.js';
 import { createTurnOutputState, finalizeTurnOutput, reduceTurnOutput } from './turn-output.js';
 import {
   EMPTY_MANIFEST_HASH,
   codingPayloadDigest,
   commitCodingTurnAtomically,
+  commitDurableTurnAtomically,
   compileTurnContext,
   listSessionMessages,
   loadSessionJoinRow,
   lookupCodingIdempotency,
-  persistDurableUserMessageOnce,
+  mapRuntimeEventToStreamEvent,
+  markDurableReceiptFailed,
+  readPersistedMessageContent,
   syncSessionConfigFingerprints,
   type SessionJoinRow,
 } from './turn-snapshot.js';
@@ -45,20 +52,6 @@ const WorkspaceConfigRowSchema = z.object({
   interaction_mode: InteractionModeSchema, is_home: z.number().int(),
   user_role: z.enum(['admin', 'member']), user_status: z.enum(['active', 'disabled', 'deleted']),
 });
-
-const MemorySearchBrokerParamsSchema = z.object({
-  query: z.string().min(1).max(512),
-  limit: z.number().int().min(1).max(50).optional(),
-});
-
-export interface DurableSubmitInput {
-  readonly sessionId: SessionId;
-  readonly ownerUserId: UserId;
-  readonly requestId: string;
-  readonly content: string;
-  readonly expectedConfigFingerprint: Sha256Hex;
-  readonly verifyOwnerAndAcl: () => Promise<void>;
-}
 
 export interface TurnOrchestratorOptions {
   readonly db: DatabaseContext;
@@ -71,38 +64,39 @@ export interface TurnOrchestratorOptions {
   readonly queue: SessionQueue;
   readonly modelProxy: HostModelProxy;
   readonly codingLauncher: CodingProcessLauncher;
+  readonly toolBroker?: HostToolBroker;
+  readonly logger?: StructuredLogger;
   readonly approvals?: ApprovalLedger;
   readonly mountPolicy?: MountConfinementPolicy;
   readonly getDefaultProviderId?: () => ProviderId | null;
   readonly getLatestSeq?: (sessionId: SessionId) => number;
   readonly getDurableQueue?: (sessionId: SessionId) => DurableQueueView | null;
   readonly onStreamEvent?: (ownerUserId: UserId, event: StreamEvent) => void;
-  readonly durableSubmit: (
-    input: DurableSubmitInput,
-  ) => Promise<{ readonly receiptId: string; readonly state: string; readonly deduplicated: boolean }>;
+  readonly durableExecute: (input: DurableBridgeSubmitInput) => Promise<DurableTurnOutcome>;
   readonly now?: () => Date;
 }
 
 /**
  * Single-Turn Main Spine (<= 5 linear layers):
  * L6 ACL -> L2/L3 Dot/Prompt/Fingerprint -> immutable engine_kind switch
- *   ('coding': atomic idempotency + SessionQueue abort signal + HostModelProxy + CodingProcessLauncher)
- *   ('durable': L5 DurableTurnBridge admit-before-persist, zero fake assistant text)
+ *   ('coding': atomic idempotency + bounded tool loop + HostToolBroker)
+ *   ('durable': L5 real Harness execution + streamed event projection + atomic settlement)
  */
 export class TurnOrchestrator {
   private readonly opts: TurnOrchestratorOptions;
+  private readonly toolBroker: HostToolBroker;
   private readonly now: () => Date;
-  private readonly inFlightTurns = new Map<string, {
-    readonly payloadDigest: Sha256Hex;
-    readonly promise: Promise<SingleTurnResult>;
-  }>();
+  private readonly inFlightTurns = new Map<string, { readonly payloadDigest: Sha256Hex; readonly promise: Promise<SingleTurnResult> }>();
 
   constructor(options: TurnOrchestratorOptions) {
     this.opts = options;
+    this.toolBroker = options.toolBroker ?? new HostToolBroker({
+      db: options.db, security: options.security, memory: options.memory,
+      ...(options.logger !== undefined ? { logger: options.logger } : {}),
+    });
     this.now = options.now ?? (() => new Date());
   }
 
-  /** Computes the exact initial provider_id and config_fingerprint for a new Session. */
   computeInitialSessionConfig(
     workspaceId: WorkspaceId,
     explicitProviderId?: ProviderId | null,
@@ -117,8 +111,7 @@ export class TurnOrchestrator {
       .get(workspaceId);
     if (wsRaw === undefined) throw new YiDotError('NOT_FOUND', 'Workspace not found', 404);
     const ws = WorkspaceConfigRowSchema.parse(wsRaw);
-    const providerId =
-      explicitProviderId !== undefined ? explicitProviderId : (this.opts.getDefaultProviderId?.() ?? null);
+    const providerId = explicitProviderId !== undefined ? explicitProviderId : (this.opts.getDefaultProviderId?.() ?? null);
     let modelId: string | null = null;
     if (providerId !== null) {
       const pRaw: unknown = this.opts.db.prepareCached('SELECT default_model FROM providers WHERE id = ?').get(providerId);
@@ -134,10 +127,7 @@ export class TurnOrchestrator {
     return { providerId, configFingerprint: compiled.configFingerprint };
   }
 
-  getExpectedConfigFingerprint(actor: AuthPrincipal, sessionId: SessionId): {
-    readonly ownerUserId: UserId;
-    readonly configFingerprint: Sha256Hex;
-  } {
+  getExpectedConfigFingerprint(actor: AuthPrincipal, sessionId: SessionId): { readonly ownerUserId: UserId; readonly configFingerprint: Sha256Hex } {
     this.opts.security.authorizeResource(actor, { kind: 'session', id: sessionId }, 'modify');
     const row = loadSessionJoinRow(this.opts.db, sessionId);
     return { ownerUserId: row.owner_user_id, configFingerprint: compileTurnContext(this.opts.dots, row).configFingerprint };
@@ -151,11 +141,7 @@ export class TurnOrchestrator {
     return syncSessionConfigFingerprints(this.opts.db, this.opts.dots, { dotId }, toUtcIsoTimestamp(this.now()));
   }
 
-  async handleTurn(
-    actor: AuthPrincipal,
-    sessionId: SessionId,
-    request: SingleTurnRequest,
-  ): Promise<SingleTurnResult> {
+  async handleTurn(actor: AuthPrincipal, sessionId: SessionId, request: SingleTurnRequest): Promise<SingleTurnResult> {
     this.opts.security.authorizeResource(actor, { kind: 'session', id: sessionId }, 'modify');
     const row = loadSessionJoinRow(this.opts.db, sessionId);
     const compiled = compileTurnContext(this.opts.dots, row);
@@ -195,11 +181,17 @@ export class TurnOrchestrator {
     request: SingleTurnRequest,
     nowIso: UtcIsoTimestamp,
   ): Promise<SingleTurnResult> {
+    if (row.provider_id === null) {
+      throw new YiDotError('VALIDATION_FAILED', 'Session has no configured provider', 400);
+    }
     const turnId = parseTurnId(`turn_${crypto.randomUUID()}`);
-    // Admit in L5 FIRST so payload conflicts (409 INPUT_CONFLICT) reject BEFORE any message write.
-    const res = await this.opts.durableSubmit({
+    const startedAt = Date.now();
+    const outcome = await this.opts.durableExecute({
       sessionId: row.session_id,
       ownerUserId: row.owner_user_id,
+      providerId: row.provider_id,
+      modelId: compiled.modelId,
+      instructions: compiled.promptPlan.text,
       requestId: request.requestId,
       content: request.content,
       expectedConfigFingerprint: compiled.configFingerprint,
@@ -207,28 +199,55 @@ export class TurnOrchestrator {
         this.opts.security.authorizeResource(actor, { kind: 'session', id: row.session_id }, 'modify');
         return Promise.resolve();
       },
+      onEvent: (event) => this.forwardEvent(row.owner_user_id, row.session_id, turnId, event),
     });
-    const cursor = persistDurableUserMessageOnce({
-      db: this.opts.db,
-      sessionId: row.session_id,
-      receiptId: res.receiptId,
-      senderId: actor.userId,
-      content: request.content,
-      createdAt: nowIso,
+
+    const settledAt = toUtcIsoTimestamp(this.now());
+    this.opts.logger?.info('turn.durable', {
+      sessionId: row.session_id, turnId, requestId: request.requestId,
+      status: outcome.kind, durationMs: Math.max(0, Date.now() - startedAt),
     });
-    this.recordSnapshot(row.session_id, row.dot_id, compiled, nowIso);
-    // P1-8: Never fabricate assistant text before real Durable output exists.
-    return {
-      engineKind: 'durable',
-      status: 'pending',
-      sessionId: row.session_id,
-      workspaceId: row.workspace_id,
-      turnId,
-      replyText: '',
-      committedCursor: cursor,
-      receiptId: res.receiptId,
-      recordedAt: nowIso,
-    };
+
+    switch (outcome.kind) {
+      case 'completed': {
+        const cursor = commitDurableTurnAtomically({
+          db: this.opts.db, sessionId: row.session_id, receiptId: outcome.receiptId,
+          senderId: actor.userId, userContent: request.content, dotId: row.dot_id,
+          dotDisplayName: compiled.dotEff.displayName, replyText: outcome.replyText,
+          userCreatedAt: nowIso, dotCreatedAt: settledAt,
+        });
+        this.recordSnapshot(row.session_id, row.dot_id, compiled, settledAt);
+        this.opts.onStreamEvent?.(row.owner_user_id, {
+          scope: 'main', displayLevel: 'primary', sessionId: row.session_id, turnId,
+          eventType: 'turn_finished', finalizationReason: 'completed',
+        });
+        this.opts.audit.append({
+          actorUserId: actor.userId, action: 'turn.completed', resourceKind: 'session',
+          resourceId: row.session_id, metadata: { engineKind: 'durable', receiptId: outcome.receiptId },
+        });
+        return {
+          engineKind: 'durable', status: 'completed', sessionId: row.session_id, workspaceId: row.workspace_id,
+          turnId, replyText: outcome.replyText, committedCursor: cursor, receiptId: outcome.receiptId, recordedAt: nowIso,
+        };
+      }
+      case 'replayed_completed': {
+        const replyText = outcome.recoveredReplyText ?? readPersistedMessageContent(this.opts.db, outcome.answerMessageId);
+        return {
+          engineKind: 'durable', status: 'completed', sessionId: row.session_id, workspaceId: row.workspace_id,
+          turnId, replyText, committedCursor: null, receiptId: outcome.receiptId, recordedAt: nowIso,
+        };
+      }
+      case 'aborted':
+        markDurableReceiptFailed({ db: this.opts.db, sessionId: row.session_id, receiptId: outcome.receiptId, code: 'TURN_ABORTED', message: outcome.detail, settledAt });
+        this.opts.onStreamEvent?.(row.owner_user_id, { scope: 'main', displayLevel: 'primary', sessionId: row.session_id, turnId, eventType: 'turn_finished', finalizationReason: 'interrupted' });
+        throw new YiDotError('TURN_ABORTED', outcome.detail, 409);
+      case 'failed':
+        markDurableReceiptFailed({ db: this.opts.db, sessionId: row.session_id, receiptId: outcome.receiptId, code: 'PROVIDER_ERROR', message: outcome.detail, settledAt });
+        this.opts.onStreamEvent?.(row.owner_user_id, { scope: 'main', displayLevel: 'primary', sessionId: row.session_id, turnId, eventType: 'turn_finished', finalizationReason: 'error' });
+        throw new YiDotError('PROVIDER_ERROR', outcome.detail, 502);
+      case 'replayed_failed':
+        throw new YiDotError(outcome.code === 'TURN_ABORTED' ? 'TURN_ABORTED' : 'PROVIDER_ERROR', outcome.message, outcome.code === 'TURN_ABORTED' ? 409 : 502);
+    }
   }
 
   private async runCodingTurn(
@@ -239,14 +258,14 @@ export class TurnOrchestrator {
     payloadDigest: Sha256Hex,
     nowIso: UtcIsoTimestamp,
   ): Promise<SingleTurnResult> {
-    if (row.provider_id === null) {
-      throw new YiDotError('VALIDATION_FAILED', 'Session has no configured provider', 400);
-    }
+    if (row.provider_id === null) throw new YiDotError('VALIDATION_FAILED', 'Session has no configured provider', 400);
     const sessionId = row.session_id;
     const providerId = row.provider_id;
     const turnId = parseTurnId(`turn_${crypto.randomUUID()}`);
     const runId = parseRunId(`run_${crypto.randomUUID()}`);
     const executionProof = this.resolveExecutionProof(row);
+    const allowedToolNames = DEFAULT_ALLOWED_TOOL_NAMES;
+    const tools = this.toolBroker.resolveAllowedToolDefinitions(allowedToolNames);
     const queueKey = { workspaceId: row.workspace_id, sessionId, scope: 'session' as const };
 
     const replyText = await this.opts.queue.enqueue(queueKey, row.execution_mode, async (_gen, signal) => {
@@ -268,34 +287,34 @@ export class TurnOrchestrator {
             protocolVersion: 1, runId, sessionId, turnId, workspacePath: process.cwd(),
             prompt: request.content, systemPrompt: compiled.promptPlan.text, modelId: compiled.modelId,
             modelProxy: proxyCred, autoCompactEnabled: compiled.dotEff.effectivePolicy.autoCompactEnabled,
-            allowTools: true, toolNames: ['memory.search'], maxTurns: 8,
+            allowTools: true, toolNames: [...allowedToolNames], tools: [...tools], maxTurns: 8,
           },
-          onBrokerRequest: (method, params) =>
-            Promise.resolve().then(() => this.dispatchBrokerRequest(actor, row, method, params)),
-          onEvent: (event) => {
-            if (event.type === 'text_delta') {
-              outputState = reduceTurnOutput(outputState, { kind: 'text_delta', text: event.delta });
-              this.opts.onStreamEvent?.(row.owner_user_id, { scope: 'main', displayLevel: 'primary', sessionId, turnId, eventType: 'text_delta', text: event.delta });
-            } else if (event.type === 'tool_start') {
-              outputState = reduceTurnOutput(outputState, { kind: 'tool_start', toolCallId: event.toolCallId });
-              this.opts.onStreamEvent?.(row.owner_user_id, { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'tool_use_start', toolName: event.toolName, toolCallId: event.toolCallId });
-            } else if (event.type === 'tool_end') {
-              this.opts.onStreamEvent?.(row.owner_user_id, { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'tool_use_end', toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError });
-            } else if (event.type === 'usage') {
-              this.opts.onStreamEvent?.(row.owner_user_id, { scope: 'main', displayLevel: 'detail', sessionId, turnId, eventType: 'usage', usage: event.usage });
+          onBrokerRequest: (method, params) => {
+            const outcome = this.toolBroker.executeToolCall({
+              actor, sessionId, workspaceId: row.workspace_id, allowedToolNames,
+              toolName: method, rawArgs: params, turnId, requestId: request.requestId,
+            });
+            switch (outcome.kind) {
+              case 'ok': return Promise.resolve(outcome.output);
+              case 'denied': return Promise.reject(new YiDotError(outcome.code, outcome.message, 403));
+              case 'unknown_tool': return Promise.reject(new YiDotError('TOOL_NOT_ALLOWED', outcome.message, 404));
+              case 'error': return Promise.reject(new YiDotError(outcome.code, outcome.message, 500));
             }
           },
+          onEvent: (event) => {
+            if (event.type === 'text_delta') outputState = reduceTurnOutput(outputState, { kind: 'text_delta', text: event.delta });
+            else if (event.type === 'tool_start') outputState = reduceTurnOutput(outputState, { kind: 'tool_start', toolCallId: event.toolCallId });
+            this.forwardEvent(row.owner_user_id, sessionId, turnId, event);
+          },
         });
-        if (signal.aborted) throw new YiDotError('INTERNAL_ERROR', 'Coding turn aborted', 409);
+        if (signal.aborted) throw new YiDotError('TURN_ABORTED', 'Coding turn aborted', 409);
         switch (settled.finalizationReason) {
-          case 'completed':
-          case 'truncated': break;
-          case 'interrupted': throw new YiDotError('INTERNAL_ERROR', settled.error ?? 'Coding turn aborted', 409);
-          case 'error': throw new YiDotError('INTERNAL_ERROR', settled.error ?? 'Coding turn failed', 502);
-          default: {
-            const _exhaustive: never = settled.finalizationReason;
-            throw new YiDotError('INTERNAL_ERROR', `Unexpected runner settlement: ${String(_exhaustive)}`, 502);
-          }
+          case 'completed': break;
+          case 'truncated':
+            if (settled.error === 'MAX_STEPS_EXCEEDED') throw new YiDotError('MAX_STEPS_EXCEEDED', 'Maximum tool steps exceeded', 409);
+            break;
+          case 'interrupted': throw new YiDotError('TURN_ABORTED', settled.error ?? 'Coding turn aborted', 409);
+          case 'error': throw new YiDotError('PROVIDER_ERROR', settled.error ?? 'Coding turn failed', 502);
         }
         const finalized = finalizeTurnOutput(outputState);
         const text = finalized.committedText.length > 0 ? finalized.committedText : settled.text;
@@ -311,7 +330,6 @@ export class TurnOrchestrator {
       }
     });
 
-    // Atomic boundary: user + dot messages + cursor + idempotency key commit together (P0-2).
     const result = commitCodingTurnAtomically({
       db: this.opts.db, ownerUserId: row.owner_user_id, workspaceId: row.workspace_id,
       sessionId, requestId: request.requestId, payloadDigest, turnId,
@@ -340,10 +358,7 @@ export class TurnOrchestrator {
     const approvals = this.opts.approvals?.listSessionApprovals(sessionId, actor.userId) ?? [];
     const durableQueue = row.engine_kind === 'durable' ? (this.opts.getDurableQueue?.(sessionId) ?? null) : null;
     return {
-      session: {
-        sessionId: row.session_id, workspaceId: row.workspace_id, title: row.title,
-        engineKind: row.engine_kind, runtimeState: row.runtime_state, updatedAt: row.updated_at,
-      },
+      session: { sessionId: row.session_id, workspaceId: row.workspace_id, title: row.title, engineKind: row.engine_kind, runtimeState: row.runtime_state, updatedAt: row.updated_at },
       messages: [...listSessionMessages(this.opts.db, sessionId)],
       approvals: approvals.map((a) => ({ ...a })),
       preview,
@@ -353,37 +368,18 @@ export class TurnOrchestrator {
     };
   }
 
-  /** Host-authoritative broker dispatch: ignores any workspaceId/userId claimed by runner. */
-  dispatchBrokerRequest(
-    actor: AuthPrincipal,
-    row: Pick<SessionJoinRow, 'workspace_id'>,
-    method: string,
-    params: Record<string, unknown>,
-  ): unknown {
-    if (method === 'memory.search') {
-      const parsed = MemorySearchBrokerParamsSchema.parse({
-        query: params.query,
-        ...(params.limit !== undefined ? { limit: params.limit } : {}),
-      });
-      return this.opts.memory.search(actor, row.workspace_id, parsed.query, parsed.limit);
-    }
-    throw new YiDotError('FORBIDDEN', `Unauthorized broker method: ${method}`, 403);
+  private forwardEvent(ownerUserId: UserId, sessionId: SessionId, turnId: TurnId, event: RuntimeEvent): void {
+    const mapped = mapRuntimeEventToStreamEvent(sessionId, turnId, event);
+    if (mapped !== null) this.opts.onStreamEvent?.(ownerUserId, mapped);
   }
 
   private resolveExecutionProof(row: SessionJoinRow) {
-    if (row.execution_mode === 'host') {
-      return { mode: 'host' as const, witness: this.opts.security.acquireHostExecutionWitness(row.owner_user_id) };
-    }
-    if (this.opts.mountPolicy === undefined) {
-      throw new YiDotError('MOUNT_POLICY_DENIED', 'MountConfinementPolicy is required for container execution', 403);
-    }
+    if (row.execution_mode === 'host') return { mode: 'host' as const, witness: this.opts.security.acquireHostExecutionWitness(row.owner_user_id) };
+    if (this.opts.mountPolicy === undefined) throw new YiDotError('MOUNT_POLICY_DENIED', 'MountConfinementPolicy is required for container execution', 403);
     return { mode: 'container' as const, mountPlan: this.opts.mountPolicy.resolveContainerMounts([], { isHomeWorkspace: row.is_home === 1 }) };
   }
 
-  private recordSnapshot(
-    sessionId: SessionId, dotId: SessionJoinRow['dot_id'],
-    compiled: ReturnType<typeof compileTurnContext>, recordedAt: UtcIsoTimestamp,
-  ): void {
+  private recordSnapshot(sessionId: SessionId, dotId: SessionJoinRow['dot_id'], compiled: ReturnType<typeof compileTurnContext>, recordedAt: UtcIsoTimestamp): void {
     this.opts.snapshots.record({
       sessionId, dotId, dotIdentityHash: compiled.dotEff.identityHash,
       configFingerprint: compiled.configFingerprint, promptHash: compiled.promptPlan.hash,

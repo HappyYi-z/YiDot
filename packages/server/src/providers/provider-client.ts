@@ -4,6 +4,7 @@ import {
   type AuthPrincipal,
   type DatabaseContext,
   type SecretsVault,
+  type StructuredLogger,
 } from '@yidot/core';
 import {
   ProviderApiKindSchema,
@@ -17,6 +18,13 @@ import {
 import type { ProviderInvokeResult } from '@yidot/runtime-durable';
 import { z } from 'zod';
 import type { HostModelProxyInvokeInput } from '../orchestration/host-model-proxy.js';
+import {
+  buildAnthropicRequestBody,
+  buildOpenAiRequestBody,
+  parseAnthropicResponse,
+  parseOpenAiResponse,
+  type ParsedProviderResponse,
+} from './provider-codec.js';
 
 export const CreateProviderInputSchema = z.object({
   name: z.string().trim().min(1).max(64),
@@ -45,29 +53,6 @@ const ProviderInvokeRowSchema = ProviderPublicRowSchema.extend({
   api_key_ciphertext: z.string().min(1),
 });
 
-const AnthropicResponseSchema = z.object({
-  content: z.array(z.object({ type: z.string(), text: z.string().optional() })).default([]),
-  usage: z
-    .object({
-      input_tokens: z.number().int().nonnegative().default(0),
-      output_tokens: z.number().int().nonnegative().default(0),
-      cache_read_input_tokens: z.number().int().nonnegative().default(0),
-    })
-    .optional(),
-});
-
-const OpenAiResponseSchema = z.object({
-  choices: z
-    .array(z.object({ message: z.object({ content: z.string().nullable().optional() }).optional() }))
-    .default([]),
-  usage: z
-    .object({
-      prompt_tokens: z.number().int().nonnegative().default(0),
-      completion_tokens: z.number().int().nonnegative().default(0),
-    })
-    .optional(),
-});
-
 const ApiKeyStringSchema = z.string().min(1);
 
 export interface ProviderPublicRecord {
@@ -85,6 +70,7 @@ export interface ProviderRegistryOptions {
   readonly db: DatabaseContext;
   readonly vault: SecretsVault;
   readonly allowInsecureLoopback?: boolean;
+  readonly logger?: StructuredLogger;
   readonly now?: () => Date;
 }
 
@@ -150,12 +136,14 @@ export class ProviderRegistry {
   private readonly db: DatabaseContext;
   private readonly vault: SecretsVault;
   private readonly allowInsecureLoopback: boolean;
+  private readonly logger: StructuredLogger | undefined;
   private readonly now: () => Date;
 
   constructor(options: ProviderRegistryOptions) {
     this.db = options.db;
     this.vault = options.vault;
     this.allowInsecureLoopback = options.allowInsecureLoopback ?? false;
+    this.logger = options.logger;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -222,7 +210,13 @@ export class ProviderRegistry {
     return z.object({ id: ProviderIdSchema }).parse(raw).id;
   }
 
+  getProviderMeta(providerId: ProviderId): Pick<ProviderPublicRecord, 'providerId' | 'apiKind' | 'defaultModel' | 'enabled'> {
+    const rec = this.requirePublic(providerId);
+    return { providerId: rec.providerId, apiKind: rec.apiKind, defaultModel: rec.defaultModel, enabled: rec.enabled };
+  }
+
   async invoke(input: HostModelProxyInvokeInput): Promise<ProviderInvokeResult> {
+    const startedAt = Date.now();
     const raw: unknown = this.db
       .prepareCached(
         `SELECT id, name, api_kind, base_url, default_model, api_key_ciphertext, priority, enabled, is_default
@@ -245,99 +239,88 @@ export class ProviderRegistry {
     );
     const modelId = input.modelId.length > 0 ? input.modelId : row.default_model;
 
-    switch (row.api_kind) {
-      case 'anthropic-messages':
-        return this.invokeAnthropic(row.base_url, apiKey, modelId, input);
-      case 'openai-completions':
-        return this.invokeOpenAi(row.base_url, apiKey, modelId, input);
-      default: {
-        const _exhaustive: never = row.api_kind;
-        throw new YiDotError('INTERNAL_ERROR', `Unsupported apiKind: ${String(_exhaustive)}`, 500);
-      }
+    try {
+      const parsed = await this.dispatchHttp(row.api_kind, row.base_url, apiKey, modelId, input);
+      const toolCalls = parsed.completion.kind === 'tool_use' ? parsed.completion.toolCalls : [];
+      this.logger?.info('provider.invoke', {
+        sessionId: input.sessionId,
+        runId: input.runId,
+        providerId: row.id,
+        apiKind: row.api_kind,
+        modelId,
+        status: 'ok',
+        stopReason: parsed.completion.stopReason,
+        toolCallCount: toolCalls.length,
+        inputTokens: parsed.inputTokens,
+        outputTokens: parsed.outputTokens,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+      return {
+        text: parsed.completion.text,
+        toolCalls,
+        stopReason: parsed.completion.stopReason,
+        inputTokens: parsed.inputTokens,
+        outputTokens: parsed.outputTokens,
+        cacheReadTokens: parsed.cacheReadTokens,
+        reportedCostUsd: null,
+      };
+    } catch (error) {
+      const mapped = this.mapInvokeError(error, apiKey, input.signal);
+      this.logger?.warn('provider.invoke', {
+        sessionId: input.sessionId,
+        runId: input.runId,
+        providerId: row.id,
+        apiKind: row.api_kind,
+        modelId,
+        status: mapped.code,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+      throw mapped;
     }
   }
 
-  private async invokeAnthropic(
+  private mapInvokeError(error: unknown, apiKey: string, signal: AbortSignal): YiDotError {
+    if (error instanceof YiDotError) return error;
+    if (signal.aborted) {
+      return new YiDotError('TURN_ABORTED', 'Provider request aborted', 409);
+    }
+    const rawMsg = error instanceof Error ? error.message : 'Provider request failed';
+    return new YiDotError('PROVIDER_ERROR', redactSecret(rawMsg, apiKey), 502);
+  }
+
+  private async dispatchHttp(
+    apiKind: ProviderApiKind,
     baseUrl: string,
     apiKey: string,
     modelId: string,
     input: HostModelProxyInvokeInput,
-  ): Promise<ProviderInvokeResult> {
-    const response = await fetch(`${baseUrl}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: modelId,
-        max_tokens: 4096,
-        ...(input.systemPrompt.length > 0 ? { system: input.systemPrompt } : {}),
-        messages: [{ role: 'user', content: input.prompt }],
-      }),
-      signal: input.signal,
-    });
-    if (!response.ok) {
-      const errText = redactSecret(await response.text(), apiKey);
-      throw new YiDotError(
-        'INTERNAL_ERROR',
-        `Anthropic upstream error (HTTP ${response.status}): ${errText}`,
-        502,
-      );
-    }
-    const rawJson: unknown = await response.json();
-    const parsed = AnthropicResponseSchema.parse(rawJson);
-    const text = parsed.content
-      .filter((block) => block.type === 'text' && typeof block.text === 'string')
-      .map((block) => block.text ?? '')
-      .join('');
-    return {
-      text,
-      inputTokens: parsed.usage?.input_tokens ?? 0,
-      outputTokens: parsed.usage?.output_tokens ?? 0,
-      cacheReadTokens: parsed.usage?.cache_read_input_tokens ?? 0,
-      reportedCostUsd: null,
-    };
-  }
+  ): Promise<ParsedProviderResponse> {
+    const isAnthropic = apiKind === 'anthropic-messages';
+    const endpoint = isAnthropic ? `${baseUrl}/v1/messages` : `${baseUrl}/v1/chat/completions`;
+    const headers: Record<string, string> = isAnthropic
+      ? { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+      : { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` };
+    const body = isAnthropic
+      ? buildAnthropicRequestBody(modelId, input)
+      : buildOpenAiRequestBody(modelId, input);
 
-  private async invokeOpenAi(
-    baseUrl: string,
-    apiKey: string,
-    modelId: string,
-    input: HostModelProxyInvokeInput,
-  ): Promise<ProviderInvokeResult> {
-    const messages = [
-      ...(input.systemPrompt.length > 0 ? [{ role: 'system', content: input.systemPrompt }] : []),
-      { role: 'user', content: input.prompt },
-    ];
-    const response = await fetch(`${baseUrl}/v1/chat/completions`, {
+    const response = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({ model: modelId, messages }),
+      headers,
+      body: JSON.stringify(body),
       signal: input.signal,
     });
     if (!response.ok) {
       const errText = redactSecret(await response.text(), apiKey);
-      throw new YiDotError(
-        'INTERNAL_ERROR',
-        `OpenAI upstream error (HTTP ${response.status}): ${errText}`,
-        502,
-      );
+      throw new YiDotError('PROVIDER_ERROR', `${apiKind} upstream error (HTTP ${response.status}): ${errText}`, 502);
     }
-    const rawJson: unknown = await response.json();
-    const parsed = OpenAiResponseSchema.parse(rawJson);
-    const text = parsed.choices[0]?.message?.content ?? '';
-    return {
-      text,
-      inputTokens: parsed.usage?.prompt_tokens ?? 0,
-      outputTokens: parsed.usage?.completion_tokens ?? 0,
-      cacheReadTokens: 0,
-      reportedCostUsd: null,
-    };
+    let rawJson: unknown;
+    try {
+      rawJson = await response.json();
+    } catch {
+      throw new YiDotError('PROVIDER_ERROR', `${apiKind} returned invalid JSON`, 502);
+    }
+    return isAnthropic ? parseAnthropicResponse(rawJson) : parseOpenAiResponse(rawJson);
   }
 
   private requirePublic(providerId: ProviderId): ProviderPublicRecord {

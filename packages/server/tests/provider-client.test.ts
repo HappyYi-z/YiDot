@@ -210,6 +210,8 @@ describe('L1 ProviderRegistry & HTTP Client (Anthropic + OpenAI-compatible)', ()
     expect(seenAnthropicVersion).toBe('2023-06-01');
     expect(r1).toEqual({
       text: 'anthropic-reply',
+      toolCalls: [],
+      stopReason: 'stop',
       inputTokens: 15,
       outputTokens: 8,
       cacheReadTokens: 3,
@@ -229,6 +231,8 @@ describe('L1 ProviderRegistry & HTTP Client (Anthropic + OpenAI-compatible)', ()
     expect(seenOpenAiAuth).toBe('Bearer sk-oai-test-key');
     expect(r2).toEqual({
       text: 'openai-reply',
+      toolCalls: [],
+      stopReason: 'stop',
       inputTokens: 11,
       outputTokens: 6,
       cacheReadTokens: 0,
