@@ -4,9 +4,11 @@ import {
   SecretsVault, SecurityKernel, UsageStore, type AuthPrincipal,
 } from '@yidot/core';
 import {
-  EngineKindSchema, PermissionSchema, UserRoleSchema, UserStatusSchema, WorkspaceIdSchema,
+  EngineKindSchema, PermissionSchema, SessionIdSchema, UserRoleSchema, UserStatusSchema,
+  WorkspaceIdSchema, YiDotError, parseSessionId, toUtcIsoTimestamp,
   type StreamEvent, type UserId,
 } from '@yidot/protocol';
+import crypto from 'node:crypto';
 import {
   GoalEngine, GoalStore, HandoffService, MeteredModelTransport,
   createDefaultDurableSessionManager,
@@ -180,14 +182,39 @@ export function createAppContext(config: ServerConfig): AppContext {
           verifyLease: (gId, tok) => scheduler.verifyGoalLease(gId, tok),
         });
       }
-      if (job.sessionId !== null) {
-        const actor = loadInternalPrincipal(db, job.ownerUserId, 'tool_ipc');
-        if (actor !== null) {
+      const actor = loadInternalPrincipal(db, job.ownerUserId, 'tool_ipc');
+      if (actor === null) {
+        throw new YiDotError('UNAUTHORIZED', 'Schedule owner account is not active', 401);
+      }
+      switch (job.contextMode) {
+        case 'session': {
+          if (job.sessionId === null) {
+            throw new YiDotError('VALIDATION_FAILED', 'Session schedule is missing sessionId', 400);
+          }
           await orchestrator.handleTurn(actor, job.sessionId, {
             content: job.prompt,
             requestId: `sched:${job.runId}`,
             visibility: 'web_only',
           });
+          return;
+        }
+        case 'isolated': {
+          const initCfg = orchestrator.computeInitialSessionConfig(job.workspaceId);
+          if (initCfg.providerId === null) {
+            throw new YiDotError('VALIDATION_FAILED', 'No configured provider for isolated schedule run', 400);
+          }
+          const isoSessionId = parseSessionId(`sess_sch_${crypto.randomUUID()}`);
+          const nowIso = toUtcIsoTimestamp(now());
+          db.prepareCached(
+            `INSERT INTO sessions(id, workspace_id, owner_user_id, title, engine_kind, runtime_state, provider_id, config_fingerprint, runtime_revision, fence_epoch, origin_kind, origin_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'coding', 'ready', ?, ?, 1, 0, 'schedule', ?, ?, ?)`,
+          ).run(isoSessionId, job.workspaceId, job.ownerUserId, `Schedule: ${job.prompt.slice(0, 40)}`, initCfg.providerId, initCfg.configFingerprint, job.scheduleId, nowIso, nowIso);
+          await orchestrator.handleTurn(actor, isoSessionId, {
+            content: job.prompt,
+            requestId: `sched:${job.runId}`,
+            visibility: 'web_only',
+          });
+          return;
         }
       }
     },
@@ -218,7 +245,15 @@ export function createAppContext(config: ServerConfig): AppContext {
     },
   });
 
-  const rooms = new RoomService({ db, security, approvals, handoffs, now });
+  const rooms = new RoomService({
+    db,
+    security,
+    approvals,
+    handoffs,
+    computeSessionConfig: (workspaceId, dotId) =>
+      orchestrator.computeInitialSessionConfig(workspaceId, undefined, dotId),
+    now,
+  });
 
   const gateway = new HttpWsGateway({
     allowedOrigins: config.allowedOrigins,
@@ -249,8 +284,41 @@ export function createAppContext(config: ServerConfig): AppContext {
           await durableBridge.stopSession(sessionId);
           return;
         }
-        const handle = await queue.quiesce({ workspaceId: row.workspace_id, sessionId, scope: 'session' });
-        handle.release();
+        await queue.stop({ workspaceId: row.workspace_id, sessionId, scope: 'session' });
+      },
+      deleteWorkspace: async (actor, wsId) => {
+        security.authorizeResource(actor, { kind: 'workspace', id: wsId }, 'delete');
+        const rows = db.prepareCached('SELECT id, engine_kind FROM sessions WHERE workspace_id = ?').all(wsId);
+        const sessions = rows.map((r) => z.object({ id: SessionIdSchema, engine_kind: EngineKindSchema }).parse(r));
+        const codingLeases = await Promise.all(
+          sessions
+            .filter((s) => s.engine_kind === 'coding')
+            .map(async (s) => {
+              await queue.stop({ workspaceId: wsId, sessionId: s.id, scope: 'session' }, 'Workspace deleted');
+              return queue.quiesce({ workspaceId: wsId, sessionId: s.id, scope: 'session' });
+            }),
+        );
+        try {
+          for (const s of sessions) {
+            if (s.engine_kind === 'durable') {
+              await durableBridge.destroySession(s.id);
+            }
+          }
+          db.prepareCached('DELETE FROM workspaces WHERE id = ?').run(wsId);
+        } finally {
+          for (const lease of codingLeases) lease.release();
+        }
+      },
+      onWorkspaceConfigChanged: async (wsId) => {
+        const ids = orchestrator.syncWorkspaceFingerprints(wsId);
+        await durableBridge.evictSessions(ids);
+      },
+      onDotUpdated: async (dotId) => {
+        const ids = orchestrator.syncDotFingerprints(dotId);
+        await durableBridge.evictSessions(ids);
+      },
+      onAuthSessionRevoked: (authSessionId) => {
+        gateway.disconnectAuthSession(authSessionId);
       },
       now,
     },

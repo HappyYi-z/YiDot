@@ -157,6 +157,7 @@ function makeStubApi(overrides: Partial<ApiClient> = {}): ApiClient {
     getSessionSnapshot: async () => makeSnapshot(),
     sendMessage: async (_sid, body) => ({
       engineKind: 'coding',
+      status: 'completed',
       sessionId: SESS_ID,
       workspaceId: WS_ID,
       turnId: TURN_ID,
@@ -219,6 +220,7 @@ describe('Slice 5B.4 Swiss Conversation-First UI surfaces', () => {
     }));
     const sendMessage = vi.fn(async (_sid: string, body: { content: string; requestId: string }) => ({
       engineKind: 'coding' as const,
+      status: 'completed' as const,
       sessionId: SESS_ID,
       workspaceId: WS_ID,
       turnId: TURN_ID,

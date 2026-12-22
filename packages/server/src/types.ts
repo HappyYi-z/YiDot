@@ -80,6 +80,7 @@ export type SingleTurnRequest = z.infer<typeof SingleTurnRequestSchema>;
 
 export interface SingleTurnResult {
   readonly engineKind: EngineKind;
+  readonly status: 'completed' | 'pending';
   readonly sessionId: SessionId;
   readonly workspaceId: WorkspaceId;
   readonly turnId: TurnId;

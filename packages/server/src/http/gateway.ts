@@ -80,16 +80,32 @@ export class HttpWsGateway {
     this.paused = true;
   }
 
+  disconnectAuthSession(authSessionId: string): void {
+    for (const client of [...this.clients]) {
+      if (client.principal.authSessionId === authSessionId) {
+        this.clients.delete(client);
+        client.ws.close(4401, 'session_revoked');
+      }
+    }
+  }
+
   broadcastStreamEvent(ownerUserId: UserId, event: StreamEvent): number {
     const seq = (this.sessionSeq.get(event.sessionId) ?? 0) + 1;
     this.sessionSeq.set(event.sessionId, seq);
     const frame = JSON.stringify({ seq, event });
-    for (const client of this.clients) {
+    for (const client of [...this.clients]) {
       if (
         client.principal.userId === ownerUserId &&
         client.sessions.has(event.sessionId) &&
         client.ws.readyState === WebSocket.OPEN
       ) {
+        try {
+          this.services.security.assertAuthSessionActive(client.principal);
+        } catch {
+          this.clients.delete(client);
+          client.ws.close(4401, 'unauthorized');
+          continue;
+        }
         client.ws.send(frame);
       }
     }
@@ -182,6 +198,7 @@ export class HttpWsGateway {
             : Buffer.from(data).toString('utf8');
         try {
           const parsed = WsClientCommandSchema.parse(JSON.parse(text));
+          this.services.security.assertAuthSessionActive(entry.principal);
           switch (parsed.type) {
             case 'ping':
               ws.send(JSON.stringify({ type: 'pong' }));
@@ -197,7 +214,15 @@ export class HttpWsGateway {
               entry.sessions.delete(parsed.sessionId);
               break;
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof YiDotError) {
+            ws.send(JSON.stringify({ type: 'error', code: err.code }));
+            if (err.code === 'UNAUTHORIZED') {
+              this.clients.delete(entry);
+              ws.close(4401, 'unauthorized');
+            }
+            return;
+          }
           ws.send(JSON.stringify({ type: 'error', code: 'VALIDATION_FAILED' }));
         }
       });

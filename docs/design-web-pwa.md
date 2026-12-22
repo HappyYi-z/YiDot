@@ -360,3 +360,12 @@ npm run build -w @yidot/web
 node packages/server/dist/cli.js
 # 访问 http://127.0.0.1:3000
 ```
+
+---
+
+## 九、Slice 5C 实施同步记录
+
+- **切换竞态与未处理拒绝收敛**（[app-store.ts](file:///d:/Yi/Desktop/YiDot/packages/web/src/state/app-store.ts)、[stream-reducer.ts](file:///d:/Yi/Desktop/YiDot/packages/web/src/state/stream-reducer.ts)）：`selectSession` 在 `await getSessionSnapshot` 返回后复核 `get().activeSessionId === sessionId` 再应用快照与切换 WS 订阅；`turn_finished` / `approval_required` / `selectSession` 失败均捕获并写入用户可读 `notice`，消除 unhandled rejection。
+- **鉴权与数据加载解耦**：`bootstrapAuth` 仅在 `api.getMe()` 失败时置 `unauthenticated`；`hydrateAuthenticatedShell()` 失败保留 `authenticated` 并提示重试，避免瞬时网络抖动误踢至登录页。
+- **Durable `pending` 提交提示与契约对齐**：消费 `SingleTurnResponseSchema.status === 'pending'` 显示排队提示而不伪造助手消息；服务端 `POST /api/workspaces` 补齐 `isHome: 0` 与 `onboardingState: 'skipped'`，严格满足 `WorkspaceSummarySchema`。
+- **纯状态归约拆分**：将 `reduceDeltaBatch` 与 `reduceStreamEvent` 抽至 [stream-reducer.ts](file:///d:/Yi/Desktop/YiDot/packages/web/src/state/stream-reducer.ts)，保持 `app-store.ts` `<= 400` 行。

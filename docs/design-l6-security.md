@@ -461,3 +461,11 @@ stateDiagram-v2
    - `executeWithClaim` 在回调抛错/中止/超时/返回非法摘要时一律收敛至 `uncertain` 终态，后续重试绝不二次触发外部回调；
    - `revokeGrant` 原子取消绑定 `grant_id` 的 `pending`/`approved` 并置 `dispatching` 为 `uncertain`，且零波及无关 Grant；
    - 固定种子 `fast-check`（`N >= 500`）交错执行 `propose`/`decide`/`claim`/`complete`/`fail`/`revokeGrant`/`cancelScope`/`expire`，断言与 Reference Oracle 零偏离、SQLite 触发器零绕过。
+
+---
+
+## 八、Slice 5C 实施同步记录
+
+- **WebSocket 活体鉴权复验**（[auth-helpers.ts](file:///d:/Yi/Desktop/YiDot/packages/core/src/security/auth-helpers.ts)、[auth-and-acl.ts](file:///d:/Yi/Desktop/YiDot/packages/core/src/security/auth-and-acl.ts)、[gateway.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/http/gateway.ts)）：新增 `SecurityKernel.assertAuthSessionActive(principal)`。每次 `broadcastStreamEvent` 与入站 WS 命令（`subscribe`/`ping`）均复验 Cookie 会话未撤销且用户处于 `active` 状态；`POST /api/auth/logout` 同步调用 `disconnectAuthSession` 立即断开既有 WS；鉴权失败以 `4401` 关闭并返回真实 `YiDotError.code`（`UNAUTHORIZED` / `NOT_FOUND`），消除误报 `VALIDATION_FAILED`。
+- **关联资源防枚举与归属收敛**（[resource-resolver.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/http/resource-resolver.ts)、[room-service.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/rooms/room-service.ts)）：`workspace.dotId`、`goal.sessionId`、`schedule.sessionId/goalId`、`handoff.targetDotId/sourceMessageId` 全量经统一解析入口校验存在性、归属与工作区匹配，跨用户 ID 统一按 `404 NOT_FOUND` 防枚举；`handoff` 使用真实 `computeSessionConfig` 生成配置指纹，移除 `'0'.repeat(64)` 占位。
+- **Workspace 删除安全停机**：`DELETE /api/workspaces/:id` 保留 Home `403 HOME_WORKSPACE_IMMUTABLE` 不变量，删除非 Home 工作区前先中止/停稳其下 coding 会话并销毁 durable 句柄与存储文件。

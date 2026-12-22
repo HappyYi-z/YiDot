@@ -75,3 +75,13 @@
 3. **有限状态机 BFS 穷举检查器**（`tests/state-machine-exhaustive.test.ts`）：全可达状态零不变量违例、零无解死锁。
 4. **固定种子 `fast-check` 属性测试**（`tests/properties.test.ts`）：`numRuns >= 500` 随机交错轨迹比对 Reference Oracle，违例 `= 0`。
 5. **真多进程 `SIGKILL` 故障注入 + `--expose-gc` + 上游 `createStorageConformance`**（`tests/fault-injection.test.ts` & `tests/storage-conformance.test.ts`）：覆盖 F01–F12 全断点，验证零重复副作用、零静默重放、零已确认输入丢失与 LRU FD 上界。
+
+---
+
+## 九、Slice 5C 实施同步记录
+
+- **先验引擎门禁再触碰文件系统**（[ownership.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/ownership.ts)）：`acquire()` 在 `prepareCoordinatorFile` 前调用 `assertDurableSessionExists`，对 `coding` 会话或不存在会话直接抛 `409 ENGINE_UNSUPPORTED` / `404 NOT_FOUND`，保证零 `.owner.sqlite` 或会话存储文件副作用；`POST /api/sessions/:id/queue-control` 同样经 `requireOwnedSessionWithEngine(..., 'durable')` 前置拦截。
+- **Workspace 删除资源清理**（[session-pool.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/session-pool.ts)）：新增 `destroySession(sessionId)` 关闭热缓存句柄并物理删除 `.sqlite`/`-wal`/`-shm`/`.owner.sqlite*`。
+- **诚实 `pending` 提交契约（P1-8）**：[durable-bridge.ts](file:///d:/Yi/Desktop/YiDot/packages/server/src/orchestration/durable-bridge.ts) 与 `SingleTurnResponseSchema` 新增 `status: 'pending'` 与空 `replyText: ''`，严禁把 `"durable accepted (...)"` 或 `"durable replayed (...)"` 伪装为 `dot` 助手消息落库；仅先完成 L5 `durableSubmit` 接纳（冲突 `409 INPUT_CONFLICT` 零消息污染），再幂等持久化唯一 `user` 消息。
+- **合法配置变更指纹同步**：`syncWorkspaceFingerprints` / `syncDotFingerprints` 在合法 `PATCH` 后更新受影响会话 `config_fingerprint` 并驱逐 L5 暖句柄，避免将合法配置变更误判为 `CONFIG_FINGERPRINT_DRIFT` 永久 `blocked`。
+- **Goal 关联会话归属校验**（[goal-store.ts](file:///d:/Yi/Desktop/YiDot/packages/runtime-durable/src/goal-store.ts)）：创建 Goal 时在同一事务内校验可选 `sessionId` 存在、属于 `ownerUserId` 且匹配 `workspaceId`。

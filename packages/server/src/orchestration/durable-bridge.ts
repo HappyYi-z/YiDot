@@ -50,7 +50,8 @@ export class DurableTurnBridge {
 
   async submit(input: DurableBridgeSubmitInput): Promise<{
     readonly receiptId: string;
-    readonly text: string;
+    readonly state: string;
+    readonly deduplicated: boolean;
   }> {
     const session = await this.ensureActivated(input);
     const admitted = await session.submitInput({
@@ -59,14 +60,25 @@ export class DurableTurnBridge {
     });
     const snap = await session.inspect();
     this.lastSnapshots.set(input.sessionId, snap);
-    const text =
-      admitted.deduplicated
-        ? `durable replayed (${admitted.receipt.state})`
-        : `durable accepted (${admitted.receipt.state})`;
     return {
       receiptId: admitted.receipt.inputId,
-      text,
+      state: admitted.receipt.state,
+      deduplicated: admitted.deduplicated,
     };
+  }
+
+  async evictSessions(sessionIds: readonly SessionId[]): Promise<void> {
+    for (const sid of sessionIds) {
+      this.activeSessions.delete(sid);
+      this.lastSnapshots.delete(sid);
+      await this.manager.closeSession(sid);
+    }
+  }
+
+  async destroySession(sessionId: SessionId): Promise<void> {
+    this.activeSessions.delete(sessionId);
+    this.lastSnapshots.delete(sessionId);
+    await this.manager.destroySession(sessionId);
   }
 
   async applyQueueControl(input: DurableBridgeQueueControlInput): Promise<QueueControlReceipt> {

@@ -16,6 +16,7 @@ import {
 import type { QueueControlCommand } from '@yidot/runtime-durable';
 import { z } from 'zod';
 import { readJsonBody, sendJson, type RouteServices } from './http-utils.js';
+import { requireOwnedSessionWithEngine } from './resource-resolver.js';
 
 const PatchDotSchema = z.object({
   displayName: z.string().trim().min(1).max(64).optional(),
@@ -82,6 +83,7 @@ export async function handleWebSupportRoutes(
       ...(body.prompts !== undefined ? { prompts: body.prompts } : {}),
       ...(body.policy !== undefined ? { policy: body.policy } : {}),
     });
+    await services.onDotUpdated?.(dotId);
     sendJson(res, 200, updated);
     return true;
   }
@@ -146,6 +148,8 @@ export async function handleWebSupportRoutes(
     const actor = services.security.authenticateCookie(req.headers.cookie, 'http');
     const sessionId = parseSessionId(decodeURIComponent(m[1]));
     services.security.authorizeResource(actor, { kind: 'session', id: sessionId }, 'modify');
+    // P0-4: Enforce engine_kind === 'durable' BEFORE touching durable storage or queue-control.
+    requireOwnedSessionWithEngine(services.db, actor.userId, sessionId, 'durable');
     const body = QueueControlBodySchema.parse(await readJsonBody(req));
     if (services.durableQueueControl === undefined) {
       throw new YiDotError('ENGINE_UNSUPPORTED', 'Queue control is not configured', 501);

@@ -154,6 +154,33 @@ export function readLiveUserRow(db: DatabaseContext, userId: UserId): LiveUserSt
   };
 }
 
+export function checkLiveAuthSession(
+  db: DatabaseContext,
+  nowIso: UtcIsoTimestamp,
+  authSessionId: string,
+  userId: UserId,
+): void {
+  const raw: unknown = db
+    .prepareCached(
+      `SELECT s.id AS session_id, s.user_id, s.expires_at, s.revoked_at,
+              u.role, u.status, u.permissions_json
+       FROM user_sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.id = ?`,
+    )
+    .get(authSessionId);
+  if (raw === undefined) {
+    throw new YiDotError('UNAUTHORIZED', 'Session revoked or not found', 401);
+  }
+  const row = UserAuthRowSchema.parse(raw);
+  if (row.user_id !== userId || row.revoked_at !== null || nowIso >= row.expires_at) {
+    throw new YiDotError('UNAUTHORIZED', 'Session expired or revoked', 401);
+  }
+  if (row.status !== 'active') {
+    throw new YiDotError('UNAUTHORIZED', 'User account is not active', 401);
+  }
+}
+
 export function requireResourceOwner(
   db: DatabaseContext,
   sql: string,

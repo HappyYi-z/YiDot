@@ -31,6 +31,7 @@ import {
   authorizeProviderRow,
   authorizeWorkspaceRow,
   buildMachineCallbackPayload,
+  checkLiveAuthSession,
   extractSingleCookie,
   normalizeStrictOrigin,
   parsePermissionsJson,
@@ -155,6 +156,10 @@ export class SecurityKernel {
         .prepareCached('UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?')
         .run(nowIso, authSessionId);
     }, 'immediate');
+  }
+
+  assertAuthSessionActive(principal: AuthPrincipal): void {
+    checkLiveAuthSession(this.db, toUtcIsoTimestamp(this.clock.now()), principal.authSessionId, principal.userId);
   }
 
   authenticateCookie(

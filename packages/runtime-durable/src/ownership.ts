@@ -118,6 +118,8 @@ export class DurableOwnershipRegistry {
   }
 
   acquire(sessionId: SessionId, requestedDatabasePath: string): DurableOwnershipLease {
+    // Verify durable engine binding BEFORE creating any coordinator/database files on disk.
+    this.assertDurableSessionExists(sessionId);
     const canonicalDatabasePath = assertPrivateRegularPath(requestedDatabasePath);
     if (this.liveByPath.has(canonicalDatabasePath)) {
       throw new YiDotError(
@@ -241,31 +243,34 @@ export class DurableOwnershipRegistry {
     }
   }
 
+  private assertDurableSessionExists(sessionId: SessionId): FenceEpoch {
+    const raw: unknown = this.mainDb
+      .prepareCached('SELECT engine_kind, fence_epoch FROM sessions WHERE id = ?')
+      .get(sessionId);
+    if (raw === undefined) {
+      throw new YiDotError('NOT_FOUND', `Session ${sessionId} does not exist`, 404, { sessionId });
+    }
+    const parsed = FenceRowSchema.parse(raw);
+    if (parsed.engine_kind !== 'durable') {
+      throw new YiDotError(
+        'ENGINE_UNSUPPORTED',
+        `Session ${sessionId} is bound to '${parsed.engine_kind}', not 'durable'`,
+        409,
+        { sessionId, engineKind: parsed.engine_kind },
+      );
+    }
+    return parsed.fence_epoch;
+  }
+
   private advanceFenceEpoch(sessionId: SessionId): FenceEpoch {
     return this.mainDb.transaction(() => {
-      const raw: unknown = this.mainDb
-        .prepareCached('SELECT engine_kind, fence_epoch FROM sessions WHERE id = ?')
-        .get(sessionId);
-      if (raw === undefined) {
-        throw new YiDotError('NOT_FOUND', `Session ${sessionId} does not exist`, 404, {
-          sessionId,
-        });
-      }
-      const parsed = FenceRowSchema.parse(raw);
-      if (parsed.engine_kind !== 'durable') {
-        throw new YiDotError(
-          'ENGINE_UNSUPPORTED',
-          `Session ${sessionId} is bound to '${parsed.engine_kind}', not 'durable'`,
-          409,
-          { sessionId, engineKind: parsed.engine_kind },
-        );
-      }
-      const nextEpoch = FenceEpochSchema.parse(parsed.fence_epoch + 1);
+      const currentEpoch = this.assertDurableSessionExists(sessionId);
+      const nextEpoch = FenceEpochSchema.parse(currentEpoch + 1);
       this.mainDb
         .prepareCached(
           'UPDATE sessions SET fence_epoch = ?, updated_at = ? WHERE id = ? AND fence_epoch = ?',
         )
-        .run(nextEpoch, new Date().toISOString(), sessionId, parsed.fence_epoch);
+        .run(nextEpoch, new Date().toISOString(), sessionId, currentEpoch);
       return nextEpoch;
     }, 'immediate');
   }

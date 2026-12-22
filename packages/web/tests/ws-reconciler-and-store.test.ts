@@ -259,6 +259,7 @@ describe('WsReconciler & AppStore invariants', () => {
       }
       return {
         engineKind: 'coding' as const,
+        status: 'completed' as const,
         sessionId: SESS_ID,
         workspaceId: WS_ID,
         turnId: TURN_ID,

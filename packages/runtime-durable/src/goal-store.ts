@@ -3,6 +3,8 @@ import { z } from 'zod';
 import type { DatabaseContext } from '@yidot/core';
 import {
   GoalIdSchema,
+  UserIdSchema,
+  WorkspaceIdSchema,
   YiDotError,
   type GoalId,
   type SessionId,
@@ -21,6 +23,11 @@ import {
 
 const CriteriaArraySchema = z.array(z.string());
 const EvidenceArraySchema = z.array(GoalEvidenceSchema);
+
+const SessionOwnerWorkspaceRowSchema = z.object({
+  owner_user_id: UserIdSchema,
+  workspace_id: WorkspaceIdSchema,
+});
 
 export interface CreateGoalParams {
   readonly ownerUserId: UserId;
@@ -68,6 +75,21 @@ export class GoalStore {
     const now = new Date().toISOString();
 
     return this.mainDb.transaction(() => {
+      if (params.sessionId != null) {
+        const sRaw: unknown = this.mainDb
+          .prepareCached('SELECT owner_user_id, workspace_id FROM sessions WHERE id = ?')
+          .get(params.sessionId);
+        if (sRaw === undefined) {
+          throw new YiDotError('NOT_FOUND', 'Resource not found', 404);
+        }
+        const sRow = SessionOwnerWorkspaceRowSchema.parse(sRaw);
+        if (sRow.owner_user_id !== params.ownerUserId) {
+          throw new YiDotError('NOT_FOUND', 'Resource not found', 404);
+        }
+        if (sRow.workspace_id !== params.workspaceId) {
+          throw new YiDotError('VALIDATION_FAILED', 'Session does not belong to target workspace', 400);
+        }
+      }
       this.mainDb
         .prepareCached(
           `INSERT INTO goals(

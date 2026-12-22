@@ -20,12 +20,11 @@ import {
   type WebSocketLike,
 } from '../api/ws-reconciler.js';
 import { createDomainActions, type DomainActionsSlice } from './store-actions.js';
+import { reduceDeltaBatch, reduceStreamEvent } from './stream-reducer.js';
 import type {
   AppNotice,
   PrimaryRoute,
   SecondarySurface,
-  StreamingTurnBuffer,
-  ToolTraceItem,
   WebAppState,
 } from './types.js';
 
@@ -139,10 +138,16 @@ export function createAppStore(api: ApiClient, options: CreateAppStoreOptions = 
           set({ activeSessionId: sessionId, sessions: sessionsRes.sessions });
           reconciler?.connect(sessionId);
         }
-        await api.sendMessage(sessionId, { content: trimmed, requestId });
+        const turnRes = await api.sendMessage(sessionId, { content: trimmed, requestId });
         const snap = await api.getSessionSnapshot(sessionId);
         get().applySnapshot(sessionId, snap);
-        set({ draft: { status: 'idle', text: '' }, streaming: null });
+        set({
+          draft: { status: 'idle', text: '' },
+          streaming: null,
+          ...(turnRes.status === 'pending'
+            ? { notice: { tone: 'info', text: 'Queued for background execution.' } }
+            : {}),
+        });
       } catch (error) {
         set({
           draft: {
@@ -160,12 +165,23 @@ export function createAppStore(api: ApiClient, options: CreateAppStoreOptions = 
       ...createDomainActions(api, set, get),
 
       async bootstrapAuth() {
+        let user;
         try {
-          const user = await api.getMe();
-          set({ auth: { kind: 'authenticated', user }, authError: null });
-          await hydrateAuthenticatedShell();
+          user = await api.getMe();
         } catch {
           set({ auth: { kind: 'unauthenticated' }, authError: null });
+          return;
+        }
+        set({ auth: { kind: 'authenticated', user }, authError: null });
+        try {
+          await hydrateAuthenticatedShell();
+        } catch (error) {
+          set({
+            notice: {
+              tone: 'error',
+              text: extractUserErrorMessage(error, 'Signed in, but failed to load conversations.'),
+            },
+          });
         }
       },
 
@@ -232,9 +248,15 @@ export function createAppStore(api: ApiClient, options: CreateAppStoreOptions = 
 
       async selectSession(sessionId) {
         set({ activeSessionId: sessionId, streaming: null, toolTrace: [], route: 'conversation', notice: null });
-        const snap = await api.getSessionSnapshot(sessionId);
-        get().applySnapshot(sessionId, snap);
-        reconciler?.switchSession(sessionId);
+        try {
+          const snap = await api.getSessionSnapshot(sessionId);
+          if (get().activeSessionId !== sessionId) return;
+          get().applySnapshot(sessionId, snap);
+          reconciler?.switchSession(sessionId);
+        } catch (error) {
+          if (get().activeSessionId !== sessionId) return;
+          set({ notice: { tone: 'error', text: extractUserErrorMessage(error, 'Could not load conversation.') } });
+        }
       },
 
       startNewChat() {
@@ -334,55 +356,30 @@ export function createAppStore(api: ApiClient, options: CreateAppStoreOptions = 
 
       applyDeltaBatch(sessionId, deltas) {
         if (get().activeSessionId !== sessionId || deltas.length === 0) return;
-        let current: StreamingTurnBuffer | null = get().streaming;
-        for (const d of deltas) {
-          if (current === null || current.turnId !== d.turnId) {
-            current = { turnId: d.turnId, text: '', thinking: '', statusText: null };
-          }
-          current =
-            d.kind === 'text_delta'
-              ? { ...current, text: `${current.text}${d.text}` }
-              : { ...current, thinking: `${current.thinking}${d.text}` };
-        }
-        set({ streaming: current });
+        set({ streaming: reduceDeltaBatch(get().streaming, deltas) });
       },
 
       applyStreamEvent(sessionId, event) {
         if (get().activeSessionId !== sessionId) return;
-        switch (event.eventType) {
-          case 'text_delta':
-          case 'thinking_delta':
-            get().applyDeltaBatch(sessionId, [{ seq: 0, turnId: event.turnId, kind: event.eventType, text: event.text }]);
+        const { patch, effect } = reduceStreamEvent(get(), event);
+        if (Object.keys(patch).length > 0) set(patch);
+        switch (effect.kind) {
+          case 'none':
             break;
-          case 'tool_use_start': {
-            const next: ToolTraceItem = { toolCallId: event.toolCallId, toolName: event.toolName, status: 'running', turnId: event.turnId };
-            set({ toolTrace: [...get().toolTrace, next] });
-            break;
-          }
-          case 'tool_use_end':
-            set({
-              toolTrace: get().toolTrace.map((t) =>
-                t.toolCallId === event.toolCallId ? { ...t, status: event.isError ? 'error' : 'completed' } : t,
-              ),
+          case 'refresh_approvals':
+            void get().refreshApprovals().catch((error: unknown) => {
+              set({ notice: { tone: 'error', text: extractUserErrorMessage(error, 'Could not refresh approvals.') } });
             });
             break;
-          case 'status': {
-            const prev = get().streaming;
-            set({
-              streaming: prev !== null && prev.turnId === event.turnId
-                ? { ...prev, statusText: event.statusText }
-                : { turnId: event.turnId, text: '', thinking: '', statusText: event.statusText },
-            });
-            break;
-          }
-          case 'approval_required':
-            void get().refreshApprovals();
-            break;
-          case 'usage':
-            break;
-          case 'turn_finished':
-            set({ streaming: null });
-            void api.getSessionSnapshot(sessionId).then((snap) => get().applySnapshot(sessionId, snap));
+          case 'refresh_snapshot':
+            void api.getSessionSnapshot(sessionId).then(
+              (snap) => get().applySnapshot(sessionId, snap),
+              (error: unknown) => {
+                if (get().activeSessionId === sessionId) {
+                  set({ notice: { tone: 'error', text: extractUserErrorMessage(error, 'Could not refresh conversation.') } });
+                }
+              },
+            );
             break;
         }
       },

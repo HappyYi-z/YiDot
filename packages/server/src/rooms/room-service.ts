@@ -17,6 +17,7 @@ import {
 } from '@yidot/protocol';
 import type { HandoffRecord, HandoffService } from '@yidot/runtime-durable';
 import { z } from 'zod';
+import { requireOwnedActiveDot } from '../http/resource-resolver.js';
 
 const RoomRowSchema = z.object({
   id: RoomIdSchema,
@@ -61,6 +62,10 @@ export interface RoomServiceOptions {
   readonly security: SecurityKernel;
   readonly approvals: ApprovalLedger;
   readonly handoffs: HandoffService;
+  readonly computeSessionConfig?: (workspaceId: WorkspaceId, dotId: DotId) => {
+    readonly providerId: string | null;
+    readonly configFingerprint: string;
+  };
   readonly now?: () => Date;
 }
 
@@ -73,6 +78,7 @@ export class RoomService {
   private readonly security: SecurityKernel;
   private readonly approvals: ApprovalLedger;
   private readonly handoffs: HandoffService;
+  private readonly computeSessionConfig: RoomServiceOptions['computeSessionConfig'];
   private readonly now: () => Date;
 
   constructor(options: RoomServiceOptions) {
@@ -80,6 +86,7 @@ export class RoomService {
     this.security = options.security;
     this.approvals = options.approvals;
     this.handoffs = options.handoffs;
+    this.computeSessionConfig = options.computeSessionConfig;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -167,12 +174,16 @@ export class RoomService {
 
   listMessages(actor: AuthPrincipal, roomId: RoomId, limit = 100): readonly RoomMessageRecord[] {
     this.security.authorizeResource(actor, { kind: 'room', id: roomId }, 'read');
+    const safeLimit = Math.max(1, Math.min(limit, 500));
     const rows = this.db
       .prepareCached(
-        `SELECT id, sender_kind, sender_id, sender_name, content, created_at
-         FROM messages WHERE scope_kind = 'room' AND scope_id = ? ORDER BY created_at ASC, id ASC LIMIT ?`,
+        `SELECT id, sender_kind, sender_id, sender_name, content, created_at FROM (
+           SELECT id, sender_kind, sender_id, sender_name, content, created_at
+           FROM messages WHERE scope_kind = 'room' AND scope_id = ?
+           ORDER BY created_at DESC, id DESC LIMIT ?
+         ) ORDER BY created_at ASC, id ASC`,
       )
-      .all(roomId, Math.max(1, Math.min(limit, 500)));
+      .all(roomId, safeLimit);
     return rows.map((raw) => {
       const r = RoomMessageRowSchema.parse(raw);
       return Object.freeze({
@@ -191,17 +202,30 @@ export class RoomService {
   }): HandoffRecord {
     this.security.authorizeResource(actor, { kind: 'room', id: roomId }, 'modify');
     const room = this.requireOwned(actor, roomId);
+    const targetDotId = requireOwnedActiveDot(this.db, actor.userId, input.targetDotId);
+    if (input.sourceMessageId != null) {
+      const msgRow: unknown = this.db
+        .prepareCached(`SELECT id FROM messages WHERE id = ? AND scope_kind = 'room' AND scope_id = ?`)
+        .get(input.sourceMessageId, roomId);
+      if (msgRow === undefined) {
+        throw new YiDotError('NOT_FOUND', 'Source message not found in room', 404);
+      }
+    }
     const expiresAt = UtcIsoTimestampSchema.parse(input.expiresAt);
     const sessionId = parseSessionId(`sess_hoff_${crypto.randomUUID()}`);
     const nowIso = toUtcIsoTimestamp(this.now());
+    const initCfg = this.computeSessionConfig?.(room.workspaceId, targetDotId) ?? {
+      providerId: null,
+      configFingerprint: '0'.repeat(64),
+    };
 
     return this.db.transaction(() => {
       this.db
         .prepareCached(
-          `INSERT INTO sessions(id, workspace_id, owner_user_id, title, engine_kind, runtime_state, config_fingerprint, runtime_revision, fence_epoch, origin_kind, origin_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'durable', 'ready', ?, 1, 0, 'room_handoff', ?, ?, ?)`,
+          `INSERT INTO sessions(id, workspace_id, owner_user_id, title, engine_kind, runtime_state, provider_id, config_fingerprint, runtime_revision, fence_epoch, origin_kind, origin_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'durable', 'ready', ?, ?, 1, 0, 'room_handoff', ?, ?, ?)`,
         )
-        .run(sessionId, room.workspaceId, actor.userId, `Handoff from ${room.name}`, '0'.repeat(64), roomId, nowIso, nowIso);
+        .run(sessionId, room.workspaceId, actor.userId, `Handoff from ${room.name}`, initCfg.providerId, initCfg.configFingerprint, roomId, nowIso, nowIso);
 
       const grant = this.approvals.issueGrant({
         ownerUserId: actor.userId,
@@ -217,7 +241,7 @@ export class RoomService {
         originKind: 'room',
         originId: roomId,
         sourceMessageId: input.sourceMessageId ?? null,
-        targetDotId: input.targetDotId,
+        targetDotId,
         sessionId,
         grantId: grant.grantId,
       });

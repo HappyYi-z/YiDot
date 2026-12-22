@@ -192,7 +192,7 @@ describe('L1 Single-Turn Main Spine E2E (coding subprocess + durable seam + ACL)
       mountPolicy,
       durableSubmit: async ({ sessionId, content }) => {
         durableCalls.push({ sessionId, content });
-        return { receiptId: 'ir_mock_1', text: 'durable accepted' };
+        return { receiptId: 'ir_mock_1', state: 'submitted', deduplicated: false };
       },
     });
 

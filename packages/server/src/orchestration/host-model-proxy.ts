@@ -28,6 +28,8 @@ interface RegisteredRun {
   readonly ownerUserId: UserId;
   readonly providerId: ProviderId;
   readonly modelId: string;
+  readonly controller: AbortController;
+  readonly cleanupSignal: () => void;
   readonly authorizeDispatch: () => void | Promise<void>;
 }
 
@@ -93,11 +95,21 @@ export class HostModelProxy {
     readonly ownerUserId: UserId;
     readonly providerId: ProviderId;
     readonly modelId: string;
+    readonly signal?: AbortSignal;
     readonly authorizeDispatch?: () => void | Promise<void>;
   }): { readonly baseUrl: string; readonly ephemeralToken: string } {
     const ephemeralToken = crypto.randomBytes(32).toString('hex');
     const tokenBuffer = Buffer.from(ephemeralToken, 'utf8');
     const hash = crypto.createHash('sha256').update(tokenBuffer).digest('hex');
+    const controller = new AbortController();
+    const onParentAbort = (): void => controller.abort(input.signal?.reason);
+    if (input.signal !== undefined) {
+      if (input.signal.aborted) controller.abort(input.signal.reason);
+      else input.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const cleanupSignal = (): void => {
+      input.signal?.removeEventListener('abort', onParentAbort);
+    };
     const defaultAuthorize = (): void => {
       this.security?.acquireHostExecutionWitness(input.ownerUserId);
     };
@@ -108,6 +120,8 @@ export class HostModelProxy {
       ownerUserId: input.ownerUserId,
       providerId: input.providerId,
       modelId: input.modelId,
+      controller,
+      cleanupSignal,
       authorizeDispatch: input.authorizeDispatch ?? defaultAuthorize,
     });
     this.tokenHashByRunId.set(input.runId, hash);
@@ -118,10 +132,23 @@ export class HostModelProxy {
     const hash = this.tokenHashByRunId.get(runId);
     if (hash === undefined) return;
     this.tokenHashByRunId.delete(runId);
-    this.runsByTokenHash.delete(hash);
+    const entry = this.runsByTokenHash.get(hash);
+    if (entry !== undefined) {
+      this.runsByTokenHash.delete(hash);
+      entry.cleanupSignal();
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(new YiDotError('INTERNAL_ERROR', 'Run revoked', 409));
+      }
+    }
   }
 
   async close(): Promise<void> {
+    for (const entry of this.runsByTokenHash.values()) {
+      entry.cleanupSignal();
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(new YiDotError('INTERNAL_ERROR', 'Proxy closing', 503));
+      }
+    }
     this.runsByTokenHash.clear();
     this.tokenHashByRunId.clear();
     const server = this.server;
@@ -172,6 +199,7 @@ export class HostModelProxy {
         providerId: registered.providerId,
         modelId: registered.modelId,
         enqueuedAtMs,
+        parentSignal: registered.controller.signal,
         authorizeDispatch: async () => {
           // Live authorization gate supplied by TurnOrchestrator (active owner for container; active admin + fence for host)
           await registered.authorizeDispatch();

@@ -19,11 +19,14 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
   YiDotError,
+  type DotId,
   type PersistedMessage,
   type SessionId,
   type Sha256Hex,
+  type TurnId,
   type UserId,
   type UtcIsoTimestamp,
+  type WorkspaceId,
 } from '@yidot/protocol';
 import { z } from 'zod';
 import type { MessageCursor, SingleTurnResult } from '../types.js';
@@ -83,6 +86,7 @@ export function lookupCodingIdempotency(
   const parsed = SingleTurnResponseSchema.parse(JSON.parse(row.response_json));
   return {
     engineKind: parsed.engineKind,
+    status: parsed.status,
     sessionId: parsed.sessionId,
     workspaceId: parsed.workspaceId,
     turnId: parsed.turnId,
@@ -93,24 +97,96 @@ export function lookupCodingIdempotency(
   };
 }
 
-export function storeCodingIdempotency(
-  db: DatabaseContext,
-  ownerUserId: UserId,
-  sessionId: SessionId,
-  requestId: string,
-  payloadDigest: Sha256Hex,
-  result: SingleTurnResult,
-  createdAt: UtcIsoTimestamp,
-): void {
-  db.transaction(() => {
+/**
+ * Single atomic commit boundary for coding turns (P0-2):
+ * Re-verifies idempotency_keys, inserts user + assistant messages, advances committed cursor,
+ * and records the idempotent response in one BEGIN IMMEDIATE transaction.
+ */
+export function commitCodingTurnAtomically(input: {
+  readonly db: DatabaseContext;
+  readonly ownerUserId: UserId;
+  readonly workspaceId: WorkspaceId;
+  readonly sessionId: SessionId;
+  readonly requestId: string;
+  readonly payloadDigest: Sha256Hex;
+  readonly turnId: TurnId;
+  readonly userContent: string;
+  readonly dotId: DotId;
+  readonly dotDisplayName: string;
+  readonly replyText: string;
+  readonly userCreatedAt: UtcIsoTimestamp;
+  readonly dotCreatedAt: UtcIsoTimestamp;
+}): SingleTurnResult {
+  const { db, ownerUserId, sessionId, requestId, payloadDigest } = input;
+  return db.transaction(() => {
+    const existing = lookupCodingIdempotency(db, ownerUserId, sessionId, requestId, payloadDigest);
+    if (existing !== null) return existing;
+
+    const userMsgId = `msg_${crypto.randomUUID()}`;
+    const dotMsgId = `msg_${crypto.randomUUID()}`;
+    const cursor: MessageCursor = { timestamp: input.dotCreatedAt, messageId: dotMsgId };
+
     db.prepareCached(
-      `INSERT OR IGNORE INTO idempotency_keys(
+      `INSERT INTO messages(id, scope_kind, scope_id, sender_kind, sender_id, sender_name, content, created_at)
+       VALUES (?, 'session', ?, 'user', ?, ?, ?, ?)`,
+    ).run(userMsgId, sessionId, ownerUserId, ownerUserId, input.userContent, input.userCreatedAt);
+    db.prepareCached(
+      `INSERT INTO messages(id, scope_kind, scope_id, sender_kind, sender_id, sender_name, content, created_at)
+       VALUES (?, 'session', ?, 'dot', ?, ?, ?, ?)`,
+    ).run(dotMsgId, sessionId, input.dotId, input.dotDisplayName, input.replyText, input.dotCreatedAt);
+    db.prepareCached(`UPDATE sessions SET committed_cursor_json = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(cursor), input.dotCreatedAt, sessionId);
+
+    const result: SingleTurnResult = {
+      engineKind: 'coding',
+      status: 'completed',
+      sessionId,
+      workspaceId: input.workspaceId,
+      turnId: input.turnId,
+      replyText: input.replyText,
+      committedCursor: cursor,
+      recordedAt: input.userCreatedAt,
+    };
+    db.prepareCached(
+      `INSERT INTO idempotency_keys(
          owner_user_id, scope, request_id, payload_digest, resource_id, response_json, created_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(ownerUserId, codingIdempotencyScope(sessionId), requestId, payloadDigest, result.turnId, JSON.stringify(result), createdAt);
+    ).run(ownerUserId, codingIdempotencyScope(sessionId), requestId, payloadDigest, result.turnId, JSON.stringify(result), input.dotCreatedAt);
+    return result;
   }, 'immediate');
 }
 
+/**
+ * Persists a durable turn's user message exactly once, keyed deterministically by receiptId (P0-2, P1-8).
+ * Never writes placeholder/fake assistant messages.
+ */
+export function persistDurableUserMessageOnce(input: {
+  readonly db: DatabaseContext;
+  readonly sessionId: SessionId;
+  readonly receiptId: string;
+  readonly senderId: UserId;
+  readonly content: string;
+  readonly createdAt: UtcIsoTimestamp;
+}): MessageCursor {
+  const messageId = `msg_in_${input.receiptId}`;
+  const cursor: MessageCursor = { timestamp: input.createdAt, messageId };
+  input.db.transaction(() => {
+    const info = input.db
+      .prepareCached(
+        `INSERT OR IGNORE INTO messages(id, scope_kind, scope_id, sender_kind, sender_id, sender_name, content, created_at)
+         VALUES (?, 'session', ?, 'user', ?, ?, ?, ?)`,
+      )
+      .run(messageId, input.sessionId, input.senderId, input.senderId, input.content, input.createdAt);
+    if (Number(info.changes) === 1) {
+      input.db
+        .prepareCached(`UPDATE sessions SET committed_cursor_json = ?, updated_at = ? WHERE id = ?`)
+        .run(JSON.stringify(cursor), input.createdAt, input.sessionId);
+    }
+  }, 'immediate');
+  return cursor;
+}
+
+/** Returns the latest N messages ordered chronologically ascending (P1-6). */
 export function listSessionMessages(
   db: DatabaseContext,
   sessionId: SessionId,
@@ -119,9 +195,11 @@ export function listSessionMessages(
   const safeLimit = Math.max(1, Math.min(limit, 500));
   const rows = db
     .prepareCached(
-      `SELECT id, sender_kind, sender_id, sender_name, content, created_at
-       FROM messages WHERE scope_kind = 'session' AND scope_id = ?
-       ORDER BY created_at ASC, id ASC LIMIT ?`,
+      `SELECT id, sender_kind, sender_id, sender_name, content, created_at FROM (
+         SELECT id, sender_kind, sender_id, sender_name, content, created_at
+         FROM messages WHERE scope_kind = 'session' AND scope_id = ?
+         ORDER BY created_at DESC, id DESC LIMIT ?
+       ) ORDER BY created_at ASC, id ASC`,
     )
     .all(sessionId, safeLimit);
   return rows.map((raw) => {
@@ -147,6 +225,7 @@ export function loadSessionJoinRow(db: DatabaseContext, sessionId: SessionId): S
   return SessionJoinRowSchema.parse(raw);
 }
 
+/** Compiles all 4 Dot prompt sections (identity, soul, workflow, tools) into PromptPlan (P1-9). */
 export function compileTurnContext(dots: DotRegistry, row: SessionJoinRow) {
   const dotEff = dots.resolveEffectiveDot(row.dot_id, {
     userId: row.owner_user_id, role: row.user_role, status: row.user_status,
@@ -156,6 +235,8 @@ export function compileTurnContext(dots: DotRegistry, row: SessionJoinRow) {
     blocks: [
       { id: 'dot.identity', version: dotEff.version, scope: 'both', owner: 'dot', required: true, condition: 'always', text: dotEff.prompts.identity },
       { id: 'dot.soul', version: dotEff.version, scope: 'main', owner: 'dot', required: false, condition: 'main', text: dotEff.prompts.soul },
+      { id: 'dot.workflow', version: dotEff.version, scope: 'both', owner: 'dot', required: false, condition: 'always', text: dotEff.prompts.workflow },
+      { id: 'dot.tools', version: dotEff.version, scope: 'both', owner: 'dot', required: false, condition: 'always', text: dotEff.prompts.tools },
     ],
   });
   const modelId = row.model_id ?? 'default-model';
@@ -167,19 +248,34 @@ export function compileTurnContext(dots: DotRegistry, row: SessionJoinRow) {
   return { dotEff, promptPlan, modelId, configFingerprint };
 }
 
-export function persistSessionMessage(
-  db: DatabaseContext, sessionId: SessionId, senderKind: 'user' | 'dot',
-  senderId: string, senderName: string, content: string, createdAt: UtcIsoTimestamp,
-): MessageCursor {
-  const id = `msg_${crypto.randomUUID()}`;
-  const cursor: MessageCursor = { timestamp: createdAt, messageId: id };
+/**
+ * Recomputes config_fingerprint for all non-blocked sessions matching a workspace or Dot (P0-3).
+ * Ensures legitimate workspace/Dot updates never trip CONFIG_FINGERPRINT_DRIFT into blocked state.
+ */
+export function syncSessionConfigFingerprints(
+  db: DatabaseContext,
+  dots: DotRegistry,
+  filter: { readonly workspaceId?: WorkspaceId; readonly dotId?: DotId },
+  updatedAt: UtcIsoTimestamp,
+): readonly SessionId[] {
+  const rawRows =
+    filter.workspaceId !== undefined
+      ? db.prepareCached(`SELECT id FROM sessions WHERE workspace_id = ? AND runtime_state != 'blocked'`).all(filter.workspaceId)
+      : filter.dotId !== undefined
+        ? db.prepareCached(
+            `SELECT s.id FROM sessions s JOIN workspaces w ON w.id = s.workspace_id
+             WHERE w.dot_id = ? AND s.runtime_state != 'blocked'`,
+          ).all(filter.dotId)
+        : [];
+  const ids = rawRows.map((r) => z.object({ id: SessionIdSchema }).parse(r).id);
+  if (ids.length === 0) return [];
   db.transaction(() => {
-    db.prepareCached(
-      `INSERT INTO messages(id, scope_kind, scope_id, sender_kind, sender_id, sender_name, content, created_at)
-       VALUES (?, 'session', ?, ?, ?, ?, ?, ?)`,
-    ).run(id, sessionId, senderKind, senderId, senderName, content, createdAt);
-    db.prepareCached(`UPDATE sessions SET committed_cursor_json = ?, updated_at = ? WHERE id = ?`)
-      .run(JSON.stringify(cursor), createdAt, sessionId);
+    for (const sid of ids) {
+      const row = loadSessionJoinRow(db, sid);
+      const compiled = compileTurnContext(dots, row);
+      db.prepareCached(`UPDATE sessions SET config_fingerprint = ?, updated_at = ? WHERE id = ? AND runtime_state != 'blocked'`)
+        .run(compiled.configFingerprint, updatedAt, sid);
+    }
   }, 'immediate');
-  return cursor;
+  return ids;
 }

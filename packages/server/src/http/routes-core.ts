@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type http from 'node:http';
-import { computeSha256Hex } from '@yidot/core';
+import { canonicalJson, computeSha256Hex } from '@yidot/core';
 import {
   EngineKindSchema,
   ExecutionModeSchema,
@@ -23,6 +23,7 @@ import {
   verifyPassword,
   type RouteServices,
 } from './http-utils.js';
+import { requireOwnedActiveDot } from './resource-resolver.js';
 
 const RegisterSchema = z.object({
   username: z.string().trim().min(2).max(64),
@@ -103,8 +104,8 @@ export async function handleCoreRoutes(
         `INSERT INTO users(id, username, display_name, password_hash, role, status, permissions_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'active', '[]', ?, ?)`,
       ).run(userId, body.username, body.displayName, passwordHash, assignedRole, nowIso, nowIso);
-      const promptsJson = JSON.stringify({ identity: 'You are YiDot.', soul: 'Direct and precise.', workflow: 'Verify empirically.', tools: 'Use minimal tools.' });
-      const policyJson = JSON.stringify({ managedSkills: { mode: 'inherit' }, hostSkills: { mode: 'disabled' }, hostContextEnabled: false, allowedMcpServerIds: [], autoCompactEnabled: true });
+      const promptsJson = canonicalJson({ identity: 'You are YiDot.', soul: 'Direct and precise.', workflow: 'Verify empirically.', tools: 'Use minimal tools.' });
+      const policyJson = canonicalJson({ managedSkills: { mode: 'inherit' }, hostSkills: { mode: 'disabled' }, hostContextEnabled: false, allowedMcpServerIds: [], autoCompactEnabled: true });
       const identityHash = computeSha256Hex(promptsJson);
       services.db.prepareCached(
         `INSERT INTO dots(id, owner_user_id, display_name, is_default, version, prompts_json, policy_json, identity_hash, status, created_at, updated_at)
@@ -123,12 +124,7 @@ export async function handleCoreRoutes(
     }, 'immediate');
 
     const cookie = services.security.issueSessionCookie(userId, DEFAULT_COOKIE_TTL_MS);
-    sendJson(
-      res,
-      201,
-      { user: { userId, username: body.username, displayName: body.displayName, role }, defaultDot: { dotId }, homeWorkspace: { workspaceId: wsId } },
-      { 'set-cookie': cookie.setCookieHeader },
-    );
+    sendJson(res, 201, { user: { userId, username: body.username, displayName: body.displayName, role }, defaultDot: { dotId }, homeWorkspace: { workspaceId: wsId } }, { 'set-cookie': cookie.setCookieHeader });
     return true;
   }
 
@@ -150,6 +146,7 @@ export async function handleCoreRoutes(
   if (method === 'POST' && urlPath === '/api/auth/logout') {
     const actor = services.security.authenticateCookie(req.headers.cookie, 'http', { allowDisabledForStopOnly: true });
     services.security.revokeAuthSession(actor.authSessionId);
+    services.onAuthSessionRevoked?.(actor.authSessionId);
     sendJson(res, 200, { ok: true }, { 'set-cookie': 'yidot_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' });
     return true;
   }
@@ -159,13 +156,7 @@ export async function handleCoreRoutes(
     const row = z.object({ username: z.string(), display_name: z.string() }).parse(
       services.db.prepareCached('SELECT username, display_name FROM users WHERE id = ?').get(actor.userId),
     );
-    sendJson(res, 200, {
-      userId: actor.userId,
-      username: row.username,
-      displayName: row.display_name,
-      role: actor.role,
-      status: actor.status,
-    });
+    sendJson(res, 200, { userId: actor.userId, username: row.username, displayName: row.display_name, role: actor.role, status: actor.status });
     return true;
   }
 
@@ -197,18 +188,18 @@ export async function handleCoreRoutes(
     const actor = services.security.authenticateCookie(req.headers.cookie, 'http');
     const body = CreateWorkspaceSchema.parse(await readJsonBody(req));
     if (body.executionMode === 'host') services.security.acquireHostExecutionWitness(actor.userId);
-    const dotRow = z.object({ id: z.string() }).parse(
-      body.dotId !== undefined
-        ? services.db.prepareCached('SELECT id FROM dots WHERE id = ? AND owner_user_id = ?').get(body.dotId, actor.userId)
-        : services.db.prepareCached('SELECT id FROM dots WHERE owner_user_id = ? AND is_default = 1 AND status = \'active\'').get(actor.userId),
-    );
+    const dotId = body.dotId !== undefined
+      ? requireOwnedActiveDot(services.db, actor.userId, parseDotId(body.dotId))
+      : z.object({ id: z.string() }).parse(
+          services.db.prepareCached("SELECT id FROM dots WHERE owner_user_id = ? AND is_default = 1 AND status = 'active'").get(actor.userId),
+        ).id;
     const wsId = parseWorkspaceId(`ws_${crypto.randomUUID()}`);
     const nowIso = toUtcIsoTimestamp(services.now());
     services.db.prepareCached(
       `INSERT INTO workspaces(id, owner_user_id, dot_id, name, dir_name, execution_mode, is_home, onboarding_state, onboarding_revision, memory_store_revision, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 0, 'skipped', 0, 0, ?, ?)`,
-    ).run(wsId, actor.userId, dotRow.id, body.name, `ws-${wsId}`, body.executionMode, nowIso, nowIso);
-    sendJson(res, 201, { workspaceId: wsId, dotId: dotRow.id, name: body.name, executionMode: body.executionMode });
+    ).run(wsId, actor.userId, dotId, body.name, `ws-${wsId}`, body.executionMode, nowIso, nowIso);
+    sendJson(res, 201, { workspaceId: wsId, dotId, name: body.name, executionMode: body.executionMode, isHome: 0, onboardingState: 'skipped' });
     return true;
   }
 
@@ -231,6 +222,7 @@ export async function handleCoreRoutes(
     const body = PatchWorkspaceSchema.parse(await readJsonBody(req));
     services.security.authorizeResource(actor, { kind: 'workspace', id: wsId }, body.dotId !== undefined ? 'change_dot' : 'modify');
     if (body.executionMode === 'host') services.security.acquireHostExecutionWitness(actor.userId);
+    const targetDotId = body.dotId !== undefined ? requireOwnedActiveDot(services.db, actor.userId, parseDotId(body.dotId)) : undefined;
     const sessions = services.db.prepareCached('SELECT id FROM sessions WHERE workspace_id = ?').all(wsId);
     const leases = await Promise.all(
       sessions.map((s) => services.queue.quiesce({ workspaceId: wsId, sessionId: parseSessionId(z.object({ id: z.string() }).parse(s).id), scope: 'session' })),
@@ -238,8 +230,11 @@ export async function handleCoreRoutes(
     try {
       const nowIso = toUtcIsoTimestamp(services.now());
       if (body.name !== undefined) services.db.prepareCached('UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ?').run(body.name, nowIso, wsId);
-      if (body.dotId !== undefined) services.db.prepareCached('UPDATE workspaces SET dot_id = ?, updated_at = ? WHERE id = ?').run(parseDotId(body.dotId), nowIso, wsId);
+      if (targetDotId !== undefined) services.db.prepareCached('UPDATE workspaces SET dot_id = ?, updated_at = ? WHERE id = ?').run(targetDotId, nowIso, wsId);
       if (body.executionMode !== undefined) services.db.prepareCached('UPDATE workspaces SET execution_mode = ?, updated_at = ? WHERE id = ?').run(body.executionMode, nowIso, wsId);
+      if (targetDotId !== undefined || body.executionMode !== undefined) {
+        await services.onWorkspaceConfigChanged?.(wsId);
+      }
     } finally {
       for (const lease of leases) lease.release();
     }
@@ -251,8 +246,12 @@ export async function handleCoreRoutes(
   if (m?.[1] !== undefined) {
     const actor = services.security.authenticateCookie(req.headers.cookie, 'http');
     const wsId = parseWorkspaceId(decodeURIComponent(m[1]));
-    services.security.authorizeResource(actor, { kind: 'workspace', id: wsId }, 'delete');
-    services.db.prepareCached('DELETE FROM workspaces WHERE id = ?').run(wsId);
+    if (services.deleteWorkspace !== undefined) {
+      await services.deleteWorkspace(actor, wsId);
+    } else {
+      services.security.authorizeResource(actor, { kind: 'workspace', id: wsId }, 'delete');
+      services.db.prepareCached('DELETE FROM workspaces WHERE id = ?').run(wsId);
+    }
     sendJson(res, 200, { deleted: true, workspaceId: wsId });
     return true;
   }
@@ -338,13 +337,7 @@ export async function handleCoreRoutes(
     const item = services.memory.create(
       actor,
       { origin: 'human_turn', workspaceId: wsId, isHomeWorkspace: false, isDefaultDot: false },
-      {
-        kind: body.kind,
-        title: body.title,
-        content: body.content,
-        ...(body.canonicalKey !== undefined ? { canonicalKey: body.canonicalKey } : {}),
-        provenance: { sourceType: 'web_user', observedAt: toUtcIsoTimestamp(services.now()) },
-      },
+      { kind: body.kind, title: body.title, content: body.content, ...(body.canonicalKey !== undefined ? { canonicalKey: body.canonicalKey } : {}), provenance: { sourceType: 'web_user', observedAt: toUtcIsoTimestamp(services.now()) } },
     );
     sendJson(res, 201, item);
     return true;
@@ -360,13 +353,7 @@ export async function handleCoreRoutes(
       actor,
       { origin: 'human_turn', workspaceId: wsId, isHomeWorkspace: false, isDefaultDot: false },
       memoryId,
-      {
-        expectedRevision: body.expectedRevision,
-        ...(body.title !== undefined ? { title: body.title } : {}),
-        ...(body.content !== undefined ? { content: body.content } : {}),
-        ...(body.kind !== undefined ? { kind: body.kind } : {}),
-        provenance: { sourceType: 'web_user', observedAt: toUtcIsoTimestamp(services.now()) },
-      },
+      { expectedRevision: body.expectedRevision, ...(body.title !== undefined ? { title: body.title } : {}), ...(body.content !== undefined ? { content: body.content } : {}), ...(body.kind !== undefined ? { kind: body.kind } : {}), provenance: { sourceType: 'web_user', observedAt: toUtcIsoTimestamp(services.now()) } },
     );
     sendJson(res, 200, item);
     return true;

@@ -7,6 +7,7 @@ import {
   type UtcIsoTimestamp, type WorkspaceId,
 } from '@yidot/protocol';
 import { z } from 'zod';
+import { requireOwnedGoalInWorkspace, requireOwnedSessionInWorkspace } from '../http/resource-resolver.js';
 import { computeNextCronRun, parseCronExpression } from './cron-expr.js';
 
 const ScheduleKindSchema = z.enum(['cron', 'interval', 'once']);
@@ -149,6 +150,15 @@ export class Scheduler {
 
   createSchedule(actor: AuthPrincipal, input: CreateScheduleInput): ScheduleRecord {
     this.security.authorizeResource(actor, { kind: 'workspace', id: input.workspaceId }, 'modify');
+    if (input.contextMode === 'session' && (input.sessionId === undefined || input.sessionId === null)) {
+      throw new YiDotError('VALIDATION_FAILED', 'contextMode=session requires a bound sessionId', 400);
+    }
+    if (input.sessionId !== undefined && input.sessionId !== null) {
+      requireOwnedSessionInWorkspace(this.db, actor.userId, input.workspaceId, input.sessionId);
+    }
+    if (input.goalId !== undefined && input.goalId !== null) {
+      requireOwnedGoalInWorkspace(this.db, actor.userId, input.workspaceId, input.goalId);
+    }
     const prompt = input.prompt.trim();
     if (prompt.length === 0) throw new YiDotError('VALIDATION_FAILED', 'Schedule prompt must not be empty', 400);
     const nowDate = this.now();

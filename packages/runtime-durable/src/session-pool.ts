@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels, type Models } from '@earendil-works/pi-ai/models';
@@ -206,6 +207,16 @@ export class DurableSessionManager<Tool extends ToolRegistration = ToolRegistrat
   async closeSession(sessionId: SessionId): Promise<void> {
     await this.withSessionLock(sessionId, async () => {
       await this.closeWarmEntry(sessionId);
+    });
+  }
+
+  async destroySession(sessionId: SessionId): Promise<void> {
+    await this.withSessionLock(sessionId, async () => {
+      await this.closeWarmEntry(sessionId);
+      const base = this.sessionDatabasePath(sessionId);
+      for (const suffix of ['', '-wal', '-shm', '.owner.sqlite', '.owner.sqlite-wal', '.owner.sqlite-shm']) {
+        fs.rmSync(`${base}${suffix}`, { force: true });
+      }
     });
   }
 

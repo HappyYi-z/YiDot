@@ -17,6 +17,7 @@ import {
 import { z } from 'zod';
 import { CreateProviderInputSchema } from '../providers/provider-client.js';
 import { readJsonBody, sendJson, type RouteServices } from './http-utils.js';
+import { requireOwnedSessionInWorkspace } from './resource-resolver.js';
 
 const CreateDotSchema = z.object({
   displayName: z.string().trim().min(1).max(64),
@@ -161,10 +162,14 @@ export async function handleWorkRoutes(
     const body = CreateGoalSchema.parse(await readJsonBody(req));
     const workspaceId = parseWorkspaceId(body.workspaceId);
     services.security.authorizeResource(actor, { kind: 'workspace', id: workspaceId }, 'modify');
+    const boundSessionId =
+      body.sessionId != null
+        ? requireOwnedSessionInWorkspace(services.db, actor.userId, workspaceId, parseSessionId(body.sessionId)).sessionId
+        : null;
     const created = services.goals.createGoal({
       ownerUserId: actor.userId,
       workspaceId,
-      sessionId: body.sessionId != null ? parseSessionId(body.sessionId) : null,
+      sessionId: boundSessionId,
       objective: body.objective,
       criteria: body.criteria,
       frozenContextDigest: body.frozenContextDigest ?? '0'.repeat(64),

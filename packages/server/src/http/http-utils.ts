@@ -10,7 +10,7 @@ import type {
   SecurityKernel,
   UsageStore,
 } from '@yidot/core';
-import { YiDotError, type SessionId } from '@yidot/protocol';
+import { YiDotError, type DotId, type SessionId, type WorkspaceId } from '@yidot/protocol';
 import type { GoalEngine, QueueControlReceipt, QueueControlRequest } from '@yidot/runtime-durable';
 import { z } from 'zod';
 import type { ChannelRouter } from '../channels/channel-router.js';
@@ -43,6 +43,10 @@ export interface RouteServices {
     request: QueueControlRequest,
   ) => Promise<QueueControlReceipt>;
   readonly stopSession: (sessionId: SessionId) => Promise<void>;
+  readonly deleteWorkspace?: (actor: AuthPrincipal, workspaceId: WorkspaceId) => Promise<void>;
+  readonly onWorkspaceConfigChanged?: (workspaceId: WorkspaceId) => Promise<void>;
+  readonly onDotUpdated?: (dotId: DotId) => Promise<void>;
+  readonly onAuthSessionRevoked?: (authSessionId: string) => void;
   readonly now: () => Date;
 }
 

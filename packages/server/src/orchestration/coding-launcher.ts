@@ -23,6 +23,7 @@ export interface CodingProcessRunInput {
     params: Record<string, unknown>,
   ) => Promise<unknown>;
   readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface CodingProcessLauncherOptions {
@@ -45,6 +46,9 @@ export class CodingProcessLauncher {
   }
 
   async runSingleTurn(input: CodingProcessRunInput): Promise<RuntimeResult> {
+    if (input.signal?.aborted) {
+      throw new YiDotError('INTERNAL_ERROR', 'Coding turn aborted', 409);
+    }
     // Minimal clean environment — zero provider API keys, zero DB paths (INV-L4-03)
     const childEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH ?? '',
@@ -55,14 +59,18 @@ export class CodingProcessLauncher {
     });
 
     const timeoutMs = input.timeoutMs ?? this.defaultTimeoutMs;
+    child.stdin.on('error', () => {
+      // Child may exit or close stdin before a trailing abort/shutdown frame finishes flushing.
+    });
     const writeFrame = (frame: HostToRunnerFrame): void => {
-      if (child.stdin.writable) {
+      if (!child.stdin.destroyed && child.stdin.writable) {
         child.stdin.write(`${RUNNER_FRAME_PREFIX}${JSON.stringify(frame)}\n`);
       }
     };
 
     const rl = readline.createInterface({ input: child.stdout });
     let settled = false;
+    let onAbort: (() => void) | undefined;
 
     try {
       return await new Promise<RuntimeResult>((resolve, reject) => {
@@ -87,6 +95,19 @@ export class CodingProcessLauncher {
           clearTimeout(timer);
           reject(err);
         };
+
+        if (input.signal !== undefined) {
+          onAbort = (): void => {
+            writeFrame({ type: 'abort_run', runId: input.envelope.runId, reason: 'stopped' });
+            child.kill('SIGTERM');
+            finishErr(new YiDotError('INTERNAL_ERROR', 'Coding turn aborted', 409));
+          };
+          if (input.signal.aborted) {
+            onAbort();
+            return;
+          }
+          input.signal.addEventListener('abort', onAbort, { once: true });
+        }
 
         child.once('error', (err) => finishErr(err));
         child.once('exit', (code) => {
@@ -176,9 +197,12 @@ export class CodingProcessLauncher {
         });
       });
     } finally {
+      if (input.signal !== undefined && onAbort !== undefined) {
+        input.signal.removeEventListener('abort', onAbort);
+      }
       rl.close();
-      writeFrame({ type: 'shutdown' });
       if (child.exitCode === null && !child.killed) {
+        writeFrame({ type: 'shutdown' });
         child.kill('SIGTERM');
       }
     }
